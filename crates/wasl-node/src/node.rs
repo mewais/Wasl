@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::{watch, Notify};
 use wasit_control::{codes as ctl_codes, ControlServer, RpcError, Uplink};
-use wasit_core::{GateRequest, TurnBinding};
+use wasit_core::{GateOwner, GateRequest, TurnBinding};
 use wasit_diag::{Code, ErrorInfo, Ident};
 use wasit_runtime::wire::{Phase, SessionId};
 use wasit_runtime::SessionManager;
@@ -915,6 +915,7 @@ impl Node {
                     "to_agent": t.to,
                 }),
                 choices: wasl_proto::handoff_choices(),
+                owner: GateOwner::default(),
             };
             let Some(sid) = SessionId::parse(&t.from.session) else {
                 return;

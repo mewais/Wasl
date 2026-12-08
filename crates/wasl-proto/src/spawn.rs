@@ -16,7 +16,7 @@
 //! Without a supervisor (standalone Wasl) the node answers [`codes::SPAWN_UNAVAILABLE`].
 
 use serde::{Deserialize, Serialize};
-use wasit_core::{ChoiceText, GateChoice, GateChoiceKind, GateDecision};
+use wasit_core::{ChoiceText, GateChoice, GateChoiceKind, GateDecision, GateOwner};
 
 use crate::{codes, AgentId, DelegateError, End, TaskBrief, Topology};
 
@@ -365,6 +365,7 @@ pub fn spawn_gate(
             details: plan.details.clone(),
         }),
         choices: spawn_choices(),
+        owner: GateOwner::default(),
     }
 }
 

@@ -15,14 +15,14 @@ wasl-mcp = { path = "crates/wasl-mcp" }
 
 # Wasit: one pinned git source; local development overrides it with a `[patch]` in an
 # untracked `.cargo/config.toml` (see README.md).
-wasit-core = { git = "https://github.com/mewais/Wasit", branch = "main" }
-wasit-control = { git = "https://github.com/mewais/Wasit", branch = "main" }
-wasit-runtime = { git = "https://github.com/mewais/Wasit", branch = "main" }
-wasit-shim = { git = "https://github.com/mewais/Wasit", branch = "main" }
-wasit-fake-cli = { git = "https://github.com/mewais/Wasit", branch = "main" }
-wasit-process = { git = "https://github.com/mewais/Wasit", branch = "main" }
+wasit-core = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
+wasit-control = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
+wasit-runtime = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
+wasit-shim = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
+wasit-fake-cli = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
+wasit-process = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions" }
 # Libraries emit typed events and need no `tracing` bridge; the `wasl` binary turns it on.
-wasit-diag = { git = "https://github.com/mewais/Wasit", branch = "main", default-features = false }
+wasit-diag = { git = "https://github.com/mewais/Wasit", branch = "layer2-sessions", default-features = false }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
