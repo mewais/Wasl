@@ -165,7 +165,9 @@ impl Node {
             if r.p.state.is_terminal() {
                 return Ok(Ack {});
             }
-            r.p.state = req.state.clone();
+            // The receiver may have approved and started or finished the task without the
+            // sender seeing Queued first: `set_state` starts the clock on that exit too.
+            r.p.set_state(req.state.clone(), crate::node::now_ms());
             r.p.delivered = true;
             let ws = r.p.task.workstream.clone();
             if let TaskState::Completed { result } = &req.state {

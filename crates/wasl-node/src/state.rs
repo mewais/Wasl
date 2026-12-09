@@ -121,6 +121,24 @@ impl OutPersist {
         }
     }
 
+    /// Move the record to `state`. Any exit from a pending approval starts the deadline clock at
+    /// `now_ms`, so the approval wait never counts against the task's span; entering `Queued`
+    /// starts it too. Legacy records without a span get one derived from their absolute deadline.
+    pub fn set_state(&mut self, state: TaskState, now_ms: u64) {
+        let leaving_approval = matches!(self.state, TaskState::PendingApproval { .. })
+            && !matches!(state, TaskState::PendingApproval { .. });
+        if leaving_approval || matches!(state, TaskState::Queued) {
+            if self.deadline_span_ms.is_none() {
+                let span = self.task.deadline_ms.saturating_sub(self.task.created_ms);
+                if span > 0 {
+                    self.deadline_span_ms = Some(span);
+                }
+            }
+            self.start_deadline(now_ms);
+        }
+        self.state = state;
+    }
+
     /// The absolute deadline to enforce for this record in `state`. Pending approvals have no
     /// running clock until it is started.
     pub fn deadline_for_state(&self, state: &TaskState) -> Option<u64> {
@@ -272,10 +290,12 @@ impl SpawnPersist {
     pub fn deadline_for_phase(&self, phase: &SpawnPhase) -> Option<u64> {
         match (self.deadline_span_ms, phase) {
             (Some(_), SpawnPhase::Asking { .. }) if self.deadline_started_ms.is_none() => None,
-            _ => self
-                .deadline_started_ms
-                .or(self.deadline_ms)
-                .and_then(|start| self.planned_deadline(start)),
+            // No recorded start: `deadline_ms` is already the absolute (preview) deadline, so it
+            // stands as is rather than being re-planned from it.
+            _ => match self.deadline_started_ms {
+                Some(start) => self.planned_deadline(start),
+                None => self.deadline_ms,
+            },
         }
     }
 }
@@ -424,5 +444,78 @@ mod tests {
             .unwrap()
             .plan
             .is_none());
+    }
+
+    fn outbound(
+        state: TaskState,
+        created_ms: u64,
+        deadline_ms: u64,
+        span: Option<u64>,
+    ) -> OutPersist {
+        OutPersist {
+            task: wasl_proto::Task {
+                id: wasl_proto::TaskId("t1".into()),
+                workstream: "ws".into(),
+                from: AgentId::new("h", "a"),
+                to: AgentId::new("h", "b"),
+                mode: wasl_proto::TaskMode::Command,
+                instruction: "do it".into(),
+                attachments: vec![],
+                deadline_ms,
+                created_ms,
+                chain: vec![],
+                hop: 0,
+                parent: None,
+            },
+            state,
+            updated_ms: created_ms,
+            to_name: String::new(),
+            delivered: false,
+            gate: None,
+            cancel: None,
+            deadline_span_ms: span,
+            deadline_started_ms: None,
+            deadline_cap_ms: None,
+        }
+    }
+
+    #[test]
+    fn spawn_without_recorded_start_uses_preview_deadline() {
+        // Preview (absolute) deadline 2_000 with a 1_000 ms span and no recorded start, outside
+        // Asking: the deadline is the preview itself, not preview + span (3_000).
+        let mut p = persist(SpawnPhase::failed(End::new(EndCode::Denied), "x"));
+        p.deadline_ms = Some(2_000);
+        p.deadline_span_ms = Some(1_000);
+        assert_eq!(p.deadline_started_ms, None);
+        assert_eq!(p.deadline_for_phase(&p.phase.clone()), Some(2_000));
+
+        // Once a start is recorded the span runs from that start.
+        p.deadline_started_ms = Some(5_000);
+        assert_eq!(p.deadline_for_phase(&p.phase.clone()), Some(6_000));
+    }
+
+    #[test]
+    fn approval_to_running_starts_clock_at_approval() {
+        // Created at 1_000 with a 1_000 ms span: the preview deadline is 2_000. Approval comes
+        // at 5_000 and the receiver reports Running directly, skipping Queued.
+        let mut o = outbound(
+            TaskState::PendingApproval {
+                via: wasl_proto::ApprovalVia::Elicitation,
+            },
+            1_000,
+            2_000,
+            Some(1_000),
+        );
+        assert_eq!(o.deadline_for_state(&o.state.clone()), None);
+
+        o.set_state(
+            TaskState::Running {
+                progress: Default::default(),
+            },
+            5_000,
+        );
+        assert_eq!(o.deadline_started_ms, Some(5_000));
+        assert_eq!(o.task.deadline_ms, 6_000);
+        assert_eq!(o.deadline_for_state(&o.state.clone()), Some(6_000));
     }
 }

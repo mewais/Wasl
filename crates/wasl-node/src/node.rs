@@ -1165,16 +1165,7 @@ impl Node {
                 }
             }
             if let Some(r) = st.out.get_mut(id) {
-                if matches!(new_state, TaskState::Queued) {
-                    if r.p.deadline_span_ms.is_none() {
-                        let span = r.p.task.deadline_ms.saturating_sub(r.p.task.created_ms);
-                        if span > 0 {
-                            r.p.deadline_span_ms = Some(span);
-                        }
-                    }
-                    r.p.start_deadline(now);
-                }
-                r.p.state = new_state;
+                r.p.set_state(new_state, now);
             }
             acks.push(self.persist_out(&mut st, id));
             let brief = st.out.get(id).map(OutRec::brief);
@@ -1229,7 +1220,7 @@ impl Node {
             if r.p.state.is_terminal() {
                 return;
             }
-            r.p.state = state;
+            r.p.set_state(state, now_ms());
             self.persist_out(&mut st, id)
         };
         self.settle(ack).await;
@@ -1371,7 +1362,7 @@ impl Node {
                     expired,
                 });
             }
-            r.p.state = new_state;
+            r.p.set_state(new_state, now_ms());
             (self.persist_out(&mut st, id), gate)
         };
         self.settle(ack).await;
