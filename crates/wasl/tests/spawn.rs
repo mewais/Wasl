@@ -780,13 +780,12 @@ async fn spawn_gate_is_withdrawn_when_the_mcp_call_is_cancelled_or_its_client_di
     x.hub.shutdown().await;
 }
 
-/// A spawn whose first task's deadline already passed is refused at once; one whose deadline
-/// passes while it waits for the human is withdrawn (`spawn_expired`) and a late answer starts
-/// nothing.
+/// A spawn whose first task's deadline already passed is refused at once; one waiting for
+/// approval keeps its deadline clock stopped until the gate is answered.
 #[tokio::test]
-async fn spawn_past_its_deadline_is_refused_or_withdrawn() {
+async fn spawn_approval_outlives_deadline() {
     let x = setup(8).await;
-    let mut late = spec("w0", None, Some("what is 6*7?"));
+    let mut late = spec("w0", None, None);
     late.deadline_secs = Some(0);
     let e = refused("expired", pending_spawn(&x.a, &x.orch, "r0", late)).await;
     assert_eq!(e.code, codes::SPAWN_EXPIRED, "{e:?}");
@@ -796,21 +795,25 @@ async fn spawn_past_its_deadline_is_refused_or_withdrawn() {
     assert_eq!(ended.end, End::new(EndCode::DeadlinePassed));
     assert_eq!(ended.detail.as_deref(), Some(e.message.as_str()));
 
-    let mut soon = spec("w1", None, Some("what is 6*7?"));
+    let mut soon = spec("w1", None, None);
     soon.deadline_secs = Some(1);
     let call = pending_spawn(&x.a, &x.orch, "r1", soon);
     let gate = spawn_gate(&x.a, &x.orch, "r1").await;
-    let e = refused("expired while asking", call).await;
-    assert_eq!(e.code, codes::SPAWN_EXPIRED, "{e:?}");
-    let r =
-        x.a.assert_withdrawn(&x.orch, gate.request_id(), "allow_once", "deadline_passed")
-            .await;
-    assert_eq!(r.detail.as_deref(), Some(e.message.as_str()));
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(!call.is_finished(), "spawn call finished before approval");
+    x.a.answer(
+        &x.orch,
+        gate.request_id(),
+        SpawnDecision::AllowOnce.to_gate(),
+    )
+    .await;
+    let r = within("approved", call).await.unwrap().unwrap();
+    assert_eq!(r.name, "w1");
+    assert_eq!(x.sup.st().launch_calls, 1);
     assert_eq!(
         ended_spawn(&x.a, "r1").await.end,
-        End::new(EndCode::DeadlinePassed)
+        End::new(EndCode::Launched)
     );
-    assert_eq!(x.sup.st().launch_calls, 0);
     x.hub.shutdown().await;
 }
 

@@ -31,6 +31,25 @@ use crate::journal::{durable, Rec};
 use crate::node::{err, now_ms, Node};
 use crate::state::{GateInfo, SpawnPersist, SpawnPhase, SpawnRec};
 
+#[derive(Debug, Clone, Copy)]
+struct SpawnDeadline {
+    span_ms: Option<u64>,
+    cap_ms: Option<u64>,
+}
+
+impl SpawnDeadline {
+    fn preview(&self, start_ms: u64) -> Option<u64> {
+        match (self.span_ms, self.cap_ms) {
+            (Some(span), cap) => {
+                let raw = start_ms.saturating_add(span);
+                Some(cap.map_or(raw, |c| raw.min(c)))
+            }
+            (None, Some(cap)) => Some(cap),
+            (None, None) => None,
+        }
+    }
+}
+
 /// A `wasl.spawn` caller waiting for a request (see [`Node::spawn_outcome`]).
 struct Waiting {
     node: Node,
@@ -209,7 +228,7 @@ impl Node {
         if let Some(rx) = self.spawn_watch(&req.request_id, &me)? {
             return self.spawn_outcome(&req.request_id, rx).await;
         }
-        let (for_task, deadline_ms) = match self.spawn_deadline(&req) {
+        let (for_task, deadline_plan) = match self.spawn_deadline(&req) {
             Ok(d) => d,
             Err(why) => {
                 // Final: the request would be dead on arrival.
@@ -262,6 +281,7 @@ impl Node {
                 // A concurrent retry got here first.
                 (r.watch.subscribe(), None)
             } else {
+                let preview_deadline = deadline_plan.preview(now_ms());
                 let p = SpawnPersist {
                     request_id: req.request_id.clone(),
                     from: me,
@@ -270,7 +290,11 @@ impl Node {
                     phase: phase.clone(),
                     updated_ms: now_ms(),
                     for_task,
-                    deadline_ms,
+                    deadline_ms: preview_deadline,
+                    deadline_span_ms: deadline_plan.span_ms,
+                    deadline_started_ms: matches!(phase, SpawnPhase::Launching { .. })
+                        .then_some(now_ms()),
+                    deadline_cap_ms: deadline_plan.cap_ms,
                 };
                 let tx = watch::channel(phase.clone()).0;
                 let rx = tx.subscribe();
@@ -287,6 +311,9 @@ impl Node {
         };
         if let Some(ack) = ack {
             self.settle(ack).await;
+            if matches!(phase, SpawnPhase::Launching { .. }) {
+                self.start_spawn_deadline(&req.request_id, now_ms()).await;
+            }
             self.advance_spawn(req.request_id.clone());
         }
         self.spawn_outcome(&req.request_id, rx).await
@@ -297,7 +324,7 @@ impl Node {
     fn spawn_deadline(
         &self,
         req: &SpawnRequest,
-    ) -> Result<(Option<wasl_proto::TaskId>, Option<u64>), String> {
+    ) -> Result<(Option<wasl_proto::TaskId>, SpawnDeadline), String> {
         let now = now_ms();
         let st = self.lock();
         let parent = st
@@ -305,26 +332,27 @@ impl Node {
             .map(|r| (r.p.task.id.clone(), r.p.task.deadline_ms));
         // Without `deadline_secs` the first task gets the workstream's default deadline when
         // it is delegated (never already passed).
-        let first = req
-            .spec
-            .instruction
-            .as_ref()
-            .and(req.spec.deadline_secs)
-            .map(|secs| now.saturating_add(secs.saturating_mul(1000)));
-        let deadline = match (first, parent.as_ref().map(|p| p.1)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(d) = deadline.filter(|d| *d <= now) {
+        let span_ms = req.spec.deadline_secs.map(|secs| secs.saturating_mul(1000));
+        if matches!(span_ms, Some(0)) {
+            return Err("not spawned: the deadline has already passed".into());
+        }
+        let cap = parent.as_ref().map(|p| p.1);
+        if let Some(cap) = cap.filter(|c| *c <= now) {
             let why = match &parent {
-                Some((id, pd)) if *pd == d => format!("the task you are working on ({id})"),
+                Some((id, pd)) if *pd == cap => format!("the task you are working on ({id})"),
                 _ => "the first task".to_string(),
             };
             return Err(format!(
                 "not spawned: the deadline of {why} has already passed"
             ));
         }
-        Ok((parent.map(|p| p.0), deadline))
+        Ok((
+            parent.map(|p| p.0),
+            SpawnDeadline {
+                span_ms,
+                cap_ms: cap,
+            },
+        ))
     }
 
     /// Record a request that ended before it had a plan or a gate (a final refusal) and
@@ -356,6 +384,9 @@ impl Node {
                     updated_ms: now_ms(),
                     for_task: None,
                     deadline_ms: None,
+                    deadline_span_ms: None,
+                    deadline_started_ms: None,
+                    deadline_cap_ms: None,
                 };
                 st.spawns.insert(
                     req.request_id.clone(),
@@ -395,8 +426,9 @@ impl Node {
                 ));
             }
         }
-        match r.p.deadline_ms {
-            Some(d) if d <= now_ms() => Some((
+        let now = now_ms();
+        match r.p.deadline_for_phase(&r.p.phase) {
+            Some(d) if d <= now => Some((
                 End::new(EndCode::DeadlinePassed),
                 "not spawned: its deadline passed before the spawn was approved".into(),
             )),
@@ -487,6 +519,25 @@ impl Node {
             }
         }
         Some((old, sender))
+    }
+
+    async fn start_spawn_deadline(&self, id: &str, start_ms: u64) {
+        let ack = {
+            let mut st = self.lock();
+            let Some(r) = st.spawns.get_mut(id) else {
+                return;
+            };
+            r.p.start_deadline(start_ms);
+            self.persist_spawn(&mut st, id)
+        };
+        if let Some(a) = ack {
+            if let Err(e) = durable(a).await {
+                emit(WaslEvent::JournalNotDurable {
+                    site: JournalSite::Spawn,
+                    error: e.diag(),
+                });
+            }
+        }
     }
 
     /// The watch of an existing request with this id (the caller must be its sender).
@@ -599,8 +650,14 @@ impl Node {
         match phase {
             SpawnPhase::Asking { gate } if gate.raised => self.watch_spawn_gate(id, gate).await,
             SpawnPhase::Asking { .. } => self.raise_spawn_gate(id).await,
-            SpawnPhase::Launching { decision } => self.launch_spawn(id, decision).await,
-            SpawnPhase::Launched { launched, .. } => self.finish_spawn(id, launched).await,
+            SpawnPhase::Launching { decision } => {
+                self.start_spawn_deadline(&id, now_ms()).await;
+                self.launch_spawn(id, decision).await
+            }
+            SpawnPhase::Launched { launched, .. } => {
+                self.start_spawn_deadline(&id, now_ms()).await;
+                self.finish_spawn(id, launched).await
+            }
             SpawnPhase::Done { .. } | SpawnPhase::Failed { .. } => {}
         }
     }
@@ -676,7 +733,11 @@ impl Node {
             )
         };
         let Some(sid) = sid else { return };
-        let deadline = self.lock().spawns.get(&id).and_then(|r| r.p.deadline_ms);
+        let deadline = self
+            .lock()
+            .spawns
+            .get(&id)
+            .and_then(|r| r.p.deadline_for_phase(&r.p.phase));
         let answer = self.await_answer(&sid, &gate, || self.still_asking(&id));
         let answer = match deadline {
             None => answer.await,
@@ -775,6 +836,7 @@ impl Node {
             .transition_spawn(&id, |p| matches!(p, SpawnPhase::Asking { .. }), launching)
             .await
         {
+            self.start_spawn_deadline(&id, now_ms()).await;
             self.launch_spawn(id, decision).await;
         }
     }

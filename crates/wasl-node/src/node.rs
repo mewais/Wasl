@@ -757,7 +757,8 @@ impl Node {
                 }
                 let now = now_ms();
                 let deadline_secs = req.deadline_secs.unwrap_or(limits.default_deadline_secs);
-                let own = now.saturating_add(deadline_secs.saturating_mul(1000));
+                let span_ms = deadline_secs.saturating_mul(1000);
+                let own = now.saturating_add(span_ms);
                 let deadline_ms = parent_deadline.map_or(own, |p| own.min(p));
                 if deadline_ms <= now {
                     let msg = format!(
@@ -791,6 +792,7 @@ impl Node {
                         via: ApprovalVia::Elicitation,
                     },
                 };
+                let state_for_deadline = state.clone();
                 audits.push(AuditEntry {
                     t_ms: now,
                     workstream: ws.clone(),
@@ -828,12 +830,16 @@ impl Node {
                     watch: watch::channel(state.clone()).0,
                     p: OutPersist {
                         task,
-                        state,
+                        state: state.clone(),
                         updated_ms: now,
                         to_name,
                         delivered: false,
                         gate: None,
                         cancel: None,
+                        deadline_span_ms: Some(span_ms),
+                        deadline_started_ms: matches!(state_for_deadline, TaskState::Queued)
+                            .then_some(now),
+                        deadline_cap_ms: parent_deadline,
                     },
                     rev: 0,
                 };
@@ -1114,6 +1120,7 @@ impl Node {
             self.record_audit(a).await?;
         }
         let mut acks = Vec::new();
+        let now = now_ms();
         let (brief, gate_to_withdraw) = {
             let mut st = self.lock();
             let r = Self::awaiting_approval(&st, id)?;
@@ -1158,6 +1165,15 @@ impl Node {
                 }
             }
             if let Some(r) = st.out.get_mut(id) {
+                if matches!(new_state, TaskState::Queued) {
+                    if r.p.deadline_span_ms.is_none() {
+                        let span = r.p.task.deadline_ms.saturating_sub(r.p.task.created_ms);
+                        if span > 0 {
+                            r.p.deadline_span_ms = Some(span);
+                        }
+                    }
+                    r.p.start_deadline(now);
+                }
                 r.p.state = new_state;
             }
             acks.push(self.persist_out(&mut st, id));

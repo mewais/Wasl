@@ -38,6 +38,16 @@ pub struct OutPersist {
     /// A withdrawal still to be forwarded to the receiving host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<CancelRemoteRequest>,
+    /// How long the task has once it is approved (ms). None = legacy records whose deadline ran
+    /// from creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_span_ms: Option<u64>,
+    /// When the deadline clock started (approval/queueing). None while it still waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_started_ms: Option<u64>,
+    /// Optional cap (the delegating task's own deadline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_cap_ms: Option<u64>,
 }
 
 /// Where the receiver's turn for a task starts.
@@ -86,6 +96,43 @@ impl OutRec {
             task: self.p.task.clone(),
             state: self.p.state.clone(),
             updated_ms: self.p.updated_ms,
+        }
+    }
+}
+
+impl OutPersist {
+    fn planned_deadline(&self, start_ms: u64) -> Option<u64> {
+        let span = self.deadline_span_ms?;
+        let raw = start_ms.saturating_add(span);
+        Some(self.deadline_cap_ms.map_or(raw, |cap| raw.min(cap)))
+    }
+
+    /// Start the deadline clock (idempotent). Legacy records without a span keep their original
+    /// absolute deadline.
+    pub fn start_deadline(&mut self, start_ms: u64) {
+        if self.deadline_span_ms.is_none() {
+            return;
+        }
+        if self.deadline_started_ms.is_none() {
+            self.deadline_started_ms = Some(start_ms);
+        }
+        if let Some(d) = self.planned_deadline(self.deadline_started_ms.unwrap_or(start_ms)) {
+            self.task.deadline_ms = d;
+        }
+    }
+
+    /// The absolute deadline to enforce for this record in `state`. Pending approvals have no
+    /// running clock until it is started.
+    pub fn deadline_for_state(&self, state: &TaskState) -> Option<u64> {
+        if matches!(state, TaskState::PendingApproval { .. }) {
+            return None;
+        }
+        match self.deadline_span_ms {
+            Some(_) => {
+                let start = self.deadline_started_ms.unwrap_or(self.task.created_ms);
+                self.planned_deadline(start)
+            }
+            None => Some(self.task.deadline_ms),
         }
     }
 }
@@ -172,6 +219,16 @@ pub struct SpawnPersist {
     /// deadline, capped by `for_task`'s. Approval after it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// How long the spawn has once approved (ms). None = legacy behaviour (deadline from
+    /// request time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_span_ms: Option<u64>,
+    /// When the spawn's deadline clock started (approval). None while it still asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_started_ms: Option<u64>,
+    /// Optional cap (the caller's task deadline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_cap_ms: Option<u64>,
 }
 
 impl SpawnPersist {
@@ -190,6 +247,36 @@ impl SpawnPersist {
             end,
             detail,
         })
+    }
+
+    fn planned_deadline(&self, start_ms: u64) -> Option<u64> {
+        match (self.deadline_span_ms, self.deadline_cap_ms) {
+            (Some(span), cap) => {
+                let raw = start_ms.saturating_add(span);
+                Some(cap.map_or(raw, |c| raw.min(c)))
+            }
+            (None, Some(cap)) => Some(cap),
+            (None, None) => self.deadline_ms,
+        }
+    }
+
+    pub fn start_deadline(&mut self, start_ms: u64) {
+        if self.deadline_started_ms.is_none() {
+            self.deadline_started_ms = Some(start_ms);
+        }
+        if let Some(d) = self.planned_deadline(self.deadline_started_ms.unwrap_or(start_ms)) {
+            self.deadline_ms = Some(d);
+        }
+    }
+
+    pub fn deadline_for_phase(&self, phase: &SpawnPhase) -> Option<u64> {
+        match (self.deadline_span_ms, phase) {
+            (Some(_), SpawnPhase::Asking { .. }) if self.deadline_started_ms.is_none() => None,
+            _ => self
+                .deadline_started_ms
+                .or(self.deadline_ms)
+                .and_then(|start| self.planned_deadline(start)),
+        }
     }
 }
 
@@ -292,6 +379,9 @@ mod tests {
             updated_ms: 7,
             for_task: None,
             deadline_ms: None,
+            deadline_span_ms: None,
+            deadline_started_ms: None,
+            deadline_cap_ms: None,
         }
     }
 

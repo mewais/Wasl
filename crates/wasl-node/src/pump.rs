@@ -276,10 +276,12 @@ impl Node {
             let mut next: Option<u64> = None;
             let mut out_ids = Vec::new();
             for r in st.out.values().filter(|r| !r.p.state.is_terminal()) {
-                if r.p.task.deadline_ms <= now {
-                    out_ids.push(r.p.task.id.clone());
-                } else {
-                    next = Some(next.map_or(r.p.task.deadline_ms, |n| n.min(r.p.task.deadline_ms)));
+                if let Some(deadline) = r.p.deadline_for_state(&r.p.state) {
+                    if deadline <= now {
+                        out_ids.push(r.p.task.id.clone());
+                    } else {
+                        next = Some(next.map_or(deadline, |n| n.min(deadline)));
+                    }
                 }
             }
             let mut in_reqs = Vec::new();

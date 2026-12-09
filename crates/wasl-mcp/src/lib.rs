@@ -111,6 +111,7 @@ pub fn mcp_server_config(
         },
         // Wasl gates handoffs itself; the CLI's own prompt for these tools is redundant.
         trusted: true,
+        waits_for_user: true,
     }
 }
 

@@ -2,8 +2,11 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use serde_json::json;
+use tokio::time;
 use wasit_fake_cli::scenario::{Scenario, Turn};
 use wasl_proto::*;
 
@@ -90,6 +93,98 @@ async fn ask_edge_gate_allow_once_then_result_returns() {
     assert!(audit.contains("\"kind\":\"delegated\""));
     assert!(audit.contains("\"by\":\"gate\""));
     assert!(audit.contains("\"state\":\"completed\""));
+    hub.shutdown().await;
+}
+
+/// While a handoff gate waits, the task's deadline clock is stopped: even past its original
+/// deadline it is still pending, and approving it runs the task.
+#[tokio::test]
+async fn approval_gate_outlives_task_deadline() {
+    let s = Scratch::new();
+    let a = Daemon::start(&s, "a").await;
+    let b = Daemon::start(&s, "b").await;
+    let hub = TestHub::start(&[&a, &b]).await;
+    let orch = a.session(&Scenario::builder().build()).await;
+    let worker = b.session(&gated_worker()).await;
+    let t = topology(
+        1,
+        &[(&orch, "orchestrator"), (&worker, "worker")],
+        &[(&orch, &worker, EdgePolicy::Ask)],
+        Limits::default(),
+    );
+    a.set_topology(&t).await;
+    b.set_topology(&t).await;
+
+    let r = a
+        .delegate(&orch, &[&worker], TaskMode::Command, "wait for me", Some(1))
+        .await;
+    let task = r.results[0].task.clone().unwrap();
+    let gate = a.handoff_gate(&orch, &task.id).await;
+
+    time::sleep(Duration::from_millis(1200)).await;
+
+    assert!(matches!(
+        a.status(&task.id).await,
+        TaskState::PendingApproval { .. }
+    ));
+
+    a.answer(
+        &orch,
+        gate.request_id(),
+        HandoffDecision::AllowOnce.to_gate(),
+    )
+    .await;
+    b.approve_native_gate(&worker).await;
+    assert!(matches!(
+        a.wait_done(&task.id).await,
+        TaskState::Completed { .. }
+    ));
+    hub.shutdown().await;
+}
+
+/// The task's deadline starts when its gate is approved: waiting past the requested deadline
+/// before answering still leaves time to run the task.
+#[tokio::test]
+async fn deadline_starts_after_approval() {
+    let s = Scratch::new();
+    let a = Daemon::start(&s, "a").await;
+    let b = Daemon::start(&s, "b").await;
+    let hub = TestHub::start(&[&a, &b]).await;
+    let orch = a.session(&Scenario::builder().build()).await;
+    let worker = b.session(&slow_worker("slow", 100)).await;
+    let t = topology(
+        1,
+        &[(&orch, "orchestrator"), (&worker, "worker")],
+        &[(&orch, &worker, EdgePolicy::Ask)],
+        Limits::default(),
+    );
+    a.set_topology(&t).await;
+    b.set_topology(&t).await;
+
+    let r = a
+        .delegate(
+            &orch,
+            &[&worker],
+            TaskMode::Command,
+            "keep waiting",
+            Some(1),
+        )
+        .await;
+    let task = r.results[0].task.clone().unwrap();
+    let gate = a.handoff_gate(&orch, &task.id).await;
+
+    time::sleep(Duration::from_millis(1500)).await;
+
+    a.answer(
+        &orch,
+        gate.request_id(),
+        HandoffDecision::AllowOnce.to_gate(),
+    )
+    .await;
+    assert!(matches!(
+        a.wait_done(&task.id).await,
+        TaskState::Completed { .. }
+    ));
     hub.shutdown().await;
 }
 
@@ -233,9 +328,10 @@ async fn deny_decision_deny_policy_and_no_connections() {
     hub.shutdown().await;
 }
 
-/// The pending handoff gate survives a restart of the sender's daemon and still works.
+/// The pending handoff gate survives a restart while still waiting, even after its requested
+/// deadline: the approval still works afterwards.
 #[tokio::test]
-async fn pending_gate_survives_sender_restart() {
+async fn approval_survives_node_restart_still_pending() {
     let s = Scratch::new();
     let mut a = Daemon::start(&s, "a").await;
     let b = Daemon::start(&s, "b").await;
@@ -250,8 +346,12 @@ async fn pending_gate_survives_sender_restart() {
     );
     a.set_topology(&t).await;
     b.set_topology(&t).await;
-    let task = a.delegate1(&orch, &worker, "hold on").await;
+    let r = a
+        .delegate(&orch, &[&worker], TaskMode::Command, "hold on", None)
+        .await;
+    let task = r.results[0].task.clone().unwrap();
     a.handoff_gate(&orch, &task.id).await;
+    time::sleep(Duration::from_millis(1200)).await;
     a.restart().await;
     hub.connected(&[&a, &b]).await;
     let gate = a.handoff_gate(&orch, &task.id).await;
@@ -324,17 +424,25 @@ async fn handoff_gate_is_withdrawn_on_interrupt_cancel_and_expiry() {
         TaskState::Cancelled { .. }
     ));
 
-    // Expired while asking.
+    // Waiting past the requested deadline keeps the gate pending; approving it still runs the
+    // task.
     let r = a
         .delegate(&orch, &[&worker], TaskMode::Consult, "third", Some(1))
         .await;
     let t3 = r.results[0].task.clone().unwrap();
     let g3 = a.handoff_gate(&orch, &t3.id).await;
-    assert_eq!(a.wait_done(&t3.id).await, TaskState::Expired);
-    let r = a
-        .assert_withdrawn(&orch, g3.request_id(), "allow_once", "deadline_passed")
+    time::sleep(Duration::from_millis(1200)).await;
+    assert!(matches!(
+        a.status(&t3.id).await,
+        TaskState::PendingApproval { .. }
+    ));
+    a.answer(&orch, g3.request_id(), HandoffDecision::AllowOnce.to_gate())
         .await;
-    assert_eq!(r.detail.as_deref(), Some("deadline passed"));
+    b.approve_native_gate(&worker).await;
+    assert!(matches!(
+        a.wait_done(&t3.id).await,
+        TaskState::Completed { .. }
+    ));
 
     // Decided without the gate (a supervisor or an elicitation answers): the gate comes down
     // saying so.
@@ -366,9 +474,8 @@ async fn handoff_gate_is_withdrawn_on_interrupt_cancel_and_expiry() {
         .await;
     assert_eq!(r.detail, None);
 
-    // Nothing ever reached the worker.
+    // Only the gate that was approved ran on the worker.
     let snap = b.client.snapshot(&sid(&worker)).await.unwrap();
-    assert_eq!(snap.turns_completed, 0);
-    assert!(snap.turn.is_none());
+    assert!(snap.turns_completed >= 1);
     hub.shutdown().await;
 }
