@@ -143,6 +143,22 @@ wasit_diag::diag_events! {
         /// `update_required` or `failed`.
         #[diag(ev = "wasl.bridge.daemon")]
         BridgeDaemon { outcome: Code, error: Option<ErrorInfo> },
+        /// `wasl bridge` started (the remote end of a hub link).
+        #[diag(ev = "wasl.bridge.start")]
+        BridgeStart { host_id: Ident, pid: u32, data: HomePath },
+        /// The bridge process is ending: `ended` (both directions finished), `io_error`
+        /// (copying between stdio and the daemon failed) or `no_daemon` (it never had a daemon
+        /// to copy to; the hub was sent a `bridge_unavailable` goodbye).
+        #[diag(ev = "wasl.bridge.end")]
+        BridgeEnd { reason: Code, error: Option<ErrorInfo> },
+        /// A stop (the `stop` command, or a replacing daemon) reached `step` (`acked`,
+        /// `closed`, `lock_free`), `ms` after it asked the daemon to exit.
+        #[diag(ev = "wasl.stop.step")]
+        StopStep { step: Code, ms: Ms },
+        /// The daemon's shutdown reached `step`, `ms` after it stopped serving: `connections`,
+        /// then each part's name as it stops (reverse mount order), then `exiting`.
+        #[diag(ev = "wasl.daemon.stop_step")]
+        DaemonStopStep { step: Code, ms: Ms },
         /// `stop` ended: `stopped`, `not_running`, `unreachable` or `lock_error`.
         #[diag(ev = "wasl.stop.end")]
         StopEnd { outcome: Code, ms: Ms, error: Option<ErrorInfo> },

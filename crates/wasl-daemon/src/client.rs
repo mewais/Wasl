@@ -9,23 +9,28 @@ use serde_json::Value;
 use wasit_control::{
     local_endpoint, lock_path_for, start_detached, stop_daemon, ClientOptions, ConnectError,
     ControlClient, Hello, RequestOpts, StartFailed, StartSpec, Started, StopError, StopSpec,
-    Stopped, UPDATE_REQUIRED,
+    StopStep, Stopped, UPDATE_REQUIRED,
 };
 use wasl_proto::daemon::{
     identity_of, may_replace, DaemonIdentity, DaemonInfo, ReplacePolicy, ShutdownReason,
     ShutdownRequest, Verdict, INFO, SHUTDOWN,
 };
 
+use wasit_diag::Code;
+use wasl_proto::diag::{emit, WaslEvent};
+
 use crate::layout::{Layout, LOG_MAX_BYTES};
 
 /// What [`ensure_daemon`] needs: where, how to start this build (`exe args…`, normally
-/// `serve` and its flags), this build's identity, how eagerly it replaces, and the hello to
+/// `serve` and its flags, with `env` set on top of the starter's environment), this build's
+/// identity, how eagerly it replaces, and the hello to
 /// connect with (it must carry `wasl_proto::daemon::CLIENT_FEATURE`).
 #[derive(Debug, Clone)]
 pub struct EnsureSpec {
     pub layout: Layout,
     pub exe: PathBuf,
     pub args: Vec<OsString>,
+    pub env: Vec<(OsString, OsString)>,
     pub own: DaemonIdentity,
     pub policy: ReplacePolicy,
     pub hello: Hello,
@@ -203,6 +208,7 @@ async fn start(spec: &EnsureSpec) -> Result<Option<DaemonInfo>, EnsureError> {
     let started = start_detached(StartSpec {
         exe: spec.exe.clone(),
         args: spec.args.clone(),
+        env: spec.env.clone(),
         log: spec.layout.log(),
         log_max_bytes: LOG_MAX_BYTES,
         socket: spec.layout.socket(),
@@ -237,6 +243,9 @@ pub(crate) async fn stop_at(
     reason: ShutdownReason,
 ) -> Result<Stopped, StopError> {
     let params = serde_json::to_value(ShutdownRequest { reason }).unwrap_or(Value::Null);
+    // Each step is recorded so that a stuck stop says what it is waiting for (an answer, the
+    // connection's close, or the lock).
+    let began = std::time::Instant::now();
     stop_daemon(
         StopSpec {
             endpoint: local_endpoint(socket),
@@ -245,7 +254,17 @@ pub(crate) async fn stop_at(
             method: SHUTDOWN,
             params,
         },
-        |_| {},
+        |step| {
+            let step = match step {
+                StopStep::Acked => "acked",
+                StopStep::Closed => "closed",
+                StopStep::LockFree => "lock_free",
+            };
+            emit(WaslEvent::StopStep {
+                step: Code::st(step),
+                ms: crate::diag::ms(began),
+            });
+        },
     )
     .await
 }

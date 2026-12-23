@@ -348,11 +348,22 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         }
         ShutdownReason::Requested => RpcError::new(codes::SHUTTING_DOWN, "server shutting down"),
     };
+    // Each step below is bounded by its component and recorded, so a slow one is named.
+    let stopping = std::time::Instant::now();
+    let step = |step: Code| {
+        emit(WaslEvent::DaemonStopStep {
+            step,
+            ms: diag::ms(stopping),
+        })
+    };
     token.cancel();
     server.shutdown_with(goodbye, GOODBYE_GRACE).await;
+    step(Code::st("connections"));
     for p in built.parts.iter().rev() {
         p.shutdown().await;
+        step(Code::new(p.name()));
     }
+    step(Code::st("exiting"));
     code
 }
 

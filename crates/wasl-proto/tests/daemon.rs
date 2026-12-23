@@ -268,3 +268,48 @@ fn serde_round_trips_event_and_reason() {
     let back_ev: DaemonEvent = serde_json::from_value(ev_value).unwrap();
     assert_eq!(back_ev, ev);
 }
+
+/// The `daemon.info` a Marsad daemon before identities really answers (`marsad-proto`'s old
+/// `DaemonInfo`: `version: {build, target}`, no core version): a pre-identity daemon of the
+/// lowest core, which a Marsad host part replaces and plain Wasl keeps.
+#[test]
+fn identity_of_a_real_pre_identity_marsad_daemon() {
+    let info = json!({
+        "version": { "build": "0.3.0+4cc8ee4", "target": "x86_64-unknown-linux-gnu" },
+        "host_id": "box",
+        "hub": false,
+        "hub_id": "0123456789abcdef",
+        "data_dir": "/home/u/.marsad/machines/k",
+        "pid": 42,
+        "exe": "/home/u/.marsad/bin/0.3.0+4cc8ee4/Linux-x86_64/marsad-agent",
+        "socket": "/run/user/1000/marsad/abcd1234/marsad.sock"
+    });
+    let id = identity_of(&info).expect("an identity");
+    assert_eq!(id.core, PRE_IDENTITY_CORE);
+    assert_eq!(id.build, "0.3.0+4cc8ee4");
+    assert_eq!(id.target, "x86_64-unknown-linux-gnu");
+    assert_eq!(id.parts.len(), 1);
+    assert_eq!(id.parts[PRE_IDENTITY].version, "0.3.0+4cc8ee4");
+    let marsad = DaemonIdentity {
+        core: "0.2.0".into(),
+        build: "0.3.0+new".into(),
+        target: "x86_64-unknown-linux-gnu".into(),
+        parts: [(
+            "marsad.host".to_string(),
+            part_sat("0.3.0", &[PRE_IDENTITY]),
+        )]
+        .into(),
+    };
+    assert!(matches!(
+        may_replace(&marsad, &id, ReplacePolicy::Automatic),
+        Verdict::Replace(_)
+    ));
+    let plain = DaemonIdentity {
+        parts: Default::default(),
+        ..marsad
+    };
+    assert_eq!(
+        may_replace(&plain, &id, ReplacePolicy::Automatic),
+        Verdict::Keep(KeepWhy::MissingPart(PRE_IDENTITY.into()))
+    );
+}

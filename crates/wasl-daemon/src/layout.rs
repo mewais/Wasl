@@ -27,8 +27,8 @@
 //!
 //! **Legacy.** Builds before this layout were Marsad's daemon under `~/.marsad`. When the
 //! default root is used, [`Layout::legacy`] names that install so the daemon can serve its
-//! alias socket and (S9) move its data; a root given explicitly has no legacy. Knowing that
-//! path is migration, not a dependency on Marsad.
+//! alias socket and (S9) move its data; a root given explicitly has no legacy, nor does a
+//! machine without a legacy install. Knowing that path is migration, not a dependency on Marsad.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ pub struct Layout {
     /// [`Layout::run`]; it is a field of its own because a daemon that stays on the legacy data
     /// for a run (S9) must find live legacy shims under the legacy runtime directory.
     pub sessions_run: PathBuf,
-    /// The legacy install, only when the default root is used.
+    /// The legacy install, only when the default root is used and one is there.
     pub legacy: Option<Legacy>,
     /// `--socket`: an endpoint other than [`Layout::socket`]'s default (tests, a second
     /// daemon by hand). `None` for every normal daemon.
@@ -166,22 +166,23 @@ impl Layout {
         machine: String,
     ) -> io::Result<Layout> {
         let root = root.into();
+        // The runtime base override names this machine's runtime base: the legacy daemon's
+        // directory is found under it too (two machines of a shared home that share one real
+        // machine, as in tests, keep apart only by it).
+        let base_env = std::env::var_os(RUNTIME_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let run = match run {
             Some(r) => {
                 tighten_explicit_run_dir(&r)?;
                 machine::ensure_private_dir(&r)?;
                 r
             }
-            None => {
-                let base_env = std::env::var_os(RUNTIME_DIR_ENV)
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from);
-                runtime_dir_for(APP, base_env.as_deref(), &root)?
-            }
+            None => runtime_dir_for(APP, base_env.as_deref(), &root)?,
         };
         let legacy = match legacy_root_for(&root) {
             Some(l) => {
-                let legacy_run = runtime_dir_for(LEGACY_APP, None, &l)?;
+                let legacy_run = runtime_dir_for(LEGACY_APP, base_env.as_deref(), &l)?;
                 Some(Legacy {
                     data: l.join("machines").join(&machine),
                     socket: legacy_run.join(LEGACY_SOCKET),
@@ -243,12 +244,15 @@ impl Layout {
     }
 }
 
-/// The legacy root, when `root` is the default one (compared as absolute paths).
+/// The legacy root, when `root` is the default one (compared as absolute paths) and a legacy
+/// install is there (its `machines` directory: the legacy daemon kept its data in it). Without
+/// one nothing is made for it (no runtime directory, no alias).
 fn legacy_root_for(root: &Path) -> Option<PathBuf> {
     let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     (abs(root) == abs(&default_root()))
         .then(legacy_root)
         .flatten()
+        .filter(|l| l.join("machines").is_dir())
 }
 
 /// A runtime directory named with `--run-dir` that the user made with the usual umask

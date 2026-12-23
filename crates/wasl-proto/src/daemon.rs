@@ -30,6 +30,10 @@ pub const EVENTS: &str = "daemon.events";
 /// with an "update the client" error, because such a client predates the replacement rules.
 pub const CLIENT_FEATURE: &str = "wasl.daemon/1";
 
+/// The core version of a daemon whose `daemon.info` names none (Marsad's builds before
+/// identities): the lowest version.
+pub const PRE_IDENTITY_CORE: &str = "0.0.0";
+
 /// Name of the synthetic part that describes a daemon built before identities existed.
 pub const PRE_IDENTITY: &str = "pre-identity";
 
@@ -72,8 +76,8 @@ pub struct DaemonInfo {
 /// Reads a daemon's identity from its `daemon.info` reply, accepting both shapes.
 ///
 /// A new daemon returns an `identity` object. A pre-identity daemon returns a `version`
-/// object (`version`, `build`, `target`) and no identity; its identity is inferred as core =
-/// version, build and target as reported, and a single [`PRE_IDENTITY`] part whose version is
+/// object (`build`, `target`, and possibly `version`) and no identity; its identity is inferred
+/// as core = that `version` (else [`PRE_IDENTITY_CORE`]), build and target as reported, and a single [`PRE_IDENTITY`] part whose version is
 /// the build id. Returns `None` when neither shape is present.
 pub fn identity_of(info: &Value) -> Option<DaemonIdentity> {
     if let Some(identity) = info.get("identity") {
@@ -88,8 +92,14 @@ pub fn identity_of(info: &Value) -> Option<DaemonIdentity> {
             satisfies: Vec::new(),
         },
     )]);
+    // Marsad's daemons before identities say `version: {build, target}` and have no Wasl core:
+    // their core is the lowest version, so any core of this protocol is newer.
+    let core = match version.get("version") {
+        Some(v) => v.as_str()?.to_string(),
+        None => PRE_IDENTITY_CORE.to_string(),
+    };
     Some(DaemonIdentity {
-        core: version.get("version")?.as_str()?.to_string(),
+        core,
         build,
         target: version.get("target")?.as_str()?.to_string(),
         parts,

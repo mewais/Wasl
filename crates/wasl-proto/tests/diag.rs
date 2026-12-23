@@ -194,6 +194,43 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["outcome", "error"],
         ),
         (
+            WaslEvent::BridgeStart {
+                host_id: id("h1"),
+                pid: 7,
+                data: path(),
+            },
+            "wasl.bridge.start",
+            "info",
+            vec!["host_id", "pid", "data"],
+        ),
+        (
+            WaslEvent::BridgeEnd {
+                reason: Code::st("no_daemon"),
+                error: Some(err()),
+            },
+            "wasl.bridge.end",
+            "info",
+            vec!["reason", "error"],
+        ),
+        (
+            WaslEvent::StopStep {
+                step: Code::st("acked"),
+                ms: Ms(1),
+            },
+            "wasl.stop.step",
+            "info",
+            vec!["step", "ms"],
+        ),
+        (
+            WaslEvent::DaemonStopStep {
+                step: Code::st("connections"),
+                ms: Ms(2),
+            },
+            "wasl.daemon.stop_step",
+            "info",
+            vec!["step", "ms"],
+        ),
+        (
             WaslEvent::StopEnd {
                 outcome: Code::st("lock_error"),
                 ms: Ms(4),

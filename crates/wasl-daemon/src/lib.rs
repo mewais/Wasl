@@ -48,7 +48,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use wasit_control::{local_endpoint, Stopped};
-use wasit_diag::Code;
+use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
 use wasl_proto::daemon::{DaemonIdentity, PartIdentity, ReplacePolicy, ShutdownReason};
 use wasl_proto::diag::{emit, foreign, WaslEvent};
 
@@ -239,19 +239,30 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
     let layout = match o.layout() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("wasl bridge: {e}");
-            return ExitCode::from(2);
+            // No data directory, so nothing is recorded; the hub is still told why.
+            let why = e.to_string();
+            return bridge_unavailable(None, false, &why, foreign("layout", &why)).await;
         }
     };
     // A short-lived process of the machine: its few records go to the shared file.
     diag::start(Role::Bridge, &built.build, layout.diag());
     diag::panic_point();
+    emit(WaslEvent::BridgeStart {
+        host_id: Ident::new(&o.host_id()),
+        pid: std::process::id(),
+        data: HomePath::new(&layout.data),
+    });
     let hello = serve::client_hello(&built.build, &o.host_id());
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("wasl bridge: cannot locate the executable: {e}");
-            return ExitCode::from(1);
+            emit(WaslEvent::BridgeDaemon {
+                outcome: Code::st("failed"),
+                error: Some(ErrorInfo::io(&e)),
+            });
+            let why = format!("cannot locate the executable: {e}");
+            return bridge_unavailable(Some(&layout.socket()), false, &why, ErrorInfo::io(&e))
+                .await;
         }
     };
     let spec = EnsureSpec {
@@ -261,6 +272,7 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
             .chain(o.raw.iter().cloned())
             .map(OsString::from)
             .collect(),
+        env: Vec::new(),
         own: built.identity.clone(),
         policy: ReplacePolicy::Automatic,
         hello: hello.clone(),
@@ -305,8 +317,9 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
                 // What a running daemon or the OS said: code, length and fingerprint only.
                 error: Some(foreign(outcome, &e.to_string())),
             });
-            eprintln!("wasl bridge: {e}");
-            return ExitCode::from(1);
+            let error = foreign(outcome, &e.to_string());
+            let why = format!("starting the daemon failed: {e}");
+            return bridge_unavailable(Some(&layout.socket()), true, &why, error).await;
         }
     };
     let no_start = o.no_start;
@@ -331,12 +344,74 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
     )
     .await
     {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            emit(WaslEvent::BridgeEnd {
+                reason: Code::st("ended"),
+                error: None,
+            });
+            ExitCode::SUCCESS
+        }
         Err(e) => {
+            let (reason, error) = match &e {
+                wasit_control::BridgeError::Io(io) => ("io_error", ErrorInfo::io(io)),
+                // The message carries what the OS or a start said: not kept as text.
+                wasit_control::BridgeError::Unavailable(m) => {
+                    ("no_daemon", foreign("unavailable", m))
+                }
+            };
+            emit(WaslEvent::BridgeEnd {
+                reason: Code::st(reason),
+                error: Some(error),
+            });
             eprintln!("wasl bridge: {e}");
             ExitCode::from(1)
         }
     }
+}
+
+/// Ends a bridge that has no daemon to copy to, the way `wasit_control::bridge` does when its
+/// start fails: the hub's connector reads frames on stdout, not stderr, so it is told with a
+/// `progress` frame (when a start was attempted) and a `goodbye` with code
+/// `bridge_unavailable` carrying `why`, worded as that function words it.
+async fn bridge_unavailable(
+    socket: Option<&std::path::Path>,
+    started: bool,
+    why: &str,
+    error: ErrorInfo,
+) -> ExitCode {
+    use tokio::io::AsyncWriteExt;
+    use wasit_control::wire::{encode, DEFAULT_MAX_FRAME};
+    use wasit_control::{codes, Frame, RpcError, STEP_STARTING_DAEMON};
+    let message = match socket {
+        Some(s) => format!(
+            "bridge cannot reach the daemon at {:?}: {why}",
+            local_endpoint(s)
+        ),
+        None => format!("bridge cannot reach the daemon: {why}"),
+    };
+    let mut frames = Vec::new();
+    if started {
+        frames.push(Frame::Progress {
+            step: STEP_STARTING_DAEMON.into(),
+        });
+    }
+    frames.push(Frame::Goodbye {
+        reason: RpcError::new(codes::BRIDGE_UNAVAILABLE, message.clone()),
+    });
+    let mut stdout = tokio::io::stdout();
+    // Best effort: if stdout is gone there is nobody to tell.
+    for f in &frames {
+        if let Ok(line) = encode(f, DEFAULT_MAX_FRAME) {
+            let _ = stdout.write_all(&line).await;
+        }
+    }
+    let _ = stdout.flush().await;
+    emit(WaslEvent::BridgeEnd {
+        reason: Code::st("no_daemon"),
+        error: Some(error),
+    });
+    eprintln!("wasl bridge: {message}");
+    ExitCode::from(1)
 }
 
 async fn stop_command(build: &DaemonBuild, o: Options) -> ExitCode {
