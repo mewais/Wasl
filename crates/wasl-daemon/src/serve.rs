@@ -88,6 +88,10 @@ fn another(lock: &Path, words: impl std::fmt::Display) -> ExitCode {
     emit(WaslEvent::DaemonLockHeld {
         lock: HomePath::new(lock),
     });
+    crate::diag::dev_line(format_args!(
+        "another instance holds {}: exiting",
+        lock.display()
+    ));
     eprintln!("wasl: {words}");
     ExitCode::from(EXIT_ANOTHER_INSTANCE)
 }
@@ -323,6 +327,13 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
     emit(WaslEvent::DaemonReady {
         pid: std::process::id(),
     });
+    // Developer text (`WASL_LOG`): stderr only, never the diagnostics file.
+    crate::diag::dev_line(format_args!(
+        "serving {} at {} (pid {})",
+        built.build,
+        socket.display(),
+        std::process::id()
+    ));
 
     // 11. Serve until stopped.
     let (code, reason) = tokio::select! {
@@ -341,6 +352,7 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
     emit(WaslEvent::DaemonShutdown {
         reason: Code::new(reason),
     });
+    crate::diag::dev_line(format_args!("shutting down ({reason})"));
     let goodbye = match stopper.reason() {
         ShutdownReason::Replace { by } => {
             events.publish(DaemonEvent::Restarting { by });
@@ -364,6 +376,7 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         step(Code::new(p.name()));
     }
     step(Code::st("exiting"));
+    crate::diag::dev_line(format_args!("stopped"));
     code
 }
 

@@ -124,6 +124,12 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["lock"],
         ),
         (
+            WaslEvent::DaemonWaitingForHolder { lock: path() },
+            "wasl.daemon.waiting_for_holder",
+            "info",
+            vec!["lock"],
+        ),
+        (
             WaslEvent::DaemonFoundRunning {
                 running: id("0.2.0"),
                 verdict: Code::st("keep_same"),

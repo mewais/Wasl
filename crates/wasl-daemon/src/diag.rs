@@ -116,11 +116,31 @@ pub(crate) fn init_tracing() {
                     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
             )
     });
+    let dev = text.is_some();
     // Only fails when a subscriber is already set.
-    let _ = tracing_subscriber::registry()
+    let installed = tracing_subscriber::registry()
         .with(wasit_diag::tracing_layer())
         .with(text)
-        .try_init();
+        .try_init()
+        .is_ok();
+    if dev && installed {
+        dev_line(format_args!(
+            "{DEV_ENV} is set: developer log text goes to stderr"
+        ));
+    }
+}
+
+/// One line of developer text on stderr, only with [`DEV_ENV`] set: plain text, never in a
+/// diagnostics file. Wasl's own code says what happens with a `WaslEvent`, not `tracing` (see
+/// the `wasl` package's `tests/diag_sites.rs`); this is the readable companion a developer
+/// watching a daemon or bridge gets for the lifecycle steps. Its words may name paths of the
+/// daemon's own files, never stored or peer content.
+pub(crate) fn dev_line(text: std::fmt::Arguments<'_>) {
+    if developer() {
+        use std::io::Write;
+        // Not `eprintln!`: it panics when stderr is closed (a detached daemon's log may be gone).
+        let _ = writeln!(std::io::stderr().lock(), "wasl: {text}");
+    }
 }
 
 /// Milliseconds since `since`.

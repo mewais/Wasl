@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use wasit_control::{
     local_endpoint, lock_path_for, start_detached, stop_daemon, ClientOptions, ConnectError,
-    ControlClient, Hello, RequestOpts, StartFailed, StartSpec, Started, StopError, StopSpec,
-    StopStep, Stopped, UPDATE_REQUIRED,
+    ControlClient, Hello, InstanceLock, RequestOpts, StartFailed, StartSpec, Started, StopError,
+    StopSpec, StopStep, Stopped, UPDATE_REQUIRED,
 };
 use wasl_proto::daemon::{
     identity_of, may_replace, DaemonIdentity, DaemonInfo, ReplacePolicy, ShutdownReason,
     ShutdownRequest, Verdict, INFO, SHUTDOWN,
 };
 
-use wasit_diag::Code;
+use wasit_diag::{Code, HomePath};
 use wasl_proto::diag::{emit, WaslEvent};
 
 use crate::layout::{Layout, LOG_MAX_BYTES};
@@ -170,14 +170,20 @@ fn refusal(e: ConnectError) -> EnsureError {
 /// Makes sure a daemon serves `spec.layout`: keeps a running one unless `may_replace` says this
 /// build replaces it (then stops it and starts this build), and starts this build when none
 /// runs. A start that loses to a concurrent one looks again; that ends, since two equal
-/// identities keep each other. No deadline anywhere: dropping the future gives up.
+/// identities keep each other. A start that lost to a process holding the lock without
+/// serving waits until that process lets go ([`wait_for_holder`]). No deadline anywhere:
+/// dropping the future gives up.
 pub async fn ensure_daemon(spec: EnsureSpec) -> Result<Ensured, EnsureError> {
+    let mut told = false;
     loop {
         let running = find_running(&spec.layout, &spec.hello).await?;
         let Some((socket, info)) = running else {
             match start(&spec).await? {
                 Some(now) => return Ok(Ensured::Started(now)),
-                None => continue,
+                None => {
+                    wait_for_holder(&spec, &mut told).await?;
+                    continue;
+                }
             }
         };
         match may_replace(&spec.own, &info.identity, spec.policy) {
@@ -201,6 +207,43 @@ pub async fn ensure_daemon(spec: EnsureSpec) -> Result<Ensured, EnsureError> {
             }
         }
     }
+}
+
+/// After a start lost the lock (`Started::AnotherStarted`): the starting lock is free by then,
+/// so the winner is either serving — found by the next look — or a process that holds the
+/// instance lock (or the legacy one) without serving. Starting again at once would lose again
+/// at once, a new daemon per turn for as long as it holds on; this waits for the release
+/// instead, an event, then the caller looks and starts once more. Recorded once per
+/// [`ensure_daemon`] (`told`), not per turn.
+async fn wait_for_holder(spec: &EnsureSpec, told: &mut bool) -> Result<(), EnsureError> {
+    if find_running(&spec.layout, &spec.hello).await?.is_some() {
+        return Ok(());
+    }
+    let mut locks = vec![lock_path_for(&spec.layout.socket())];
+    if spec.layout.socket_override.is_none() {
+        locks.extend(
+            spec.layout
+                .legacy
+                .as_ref()
+                .map(|l| lock_path_for(&l.socket)),
+        );
+    }
+    for lock in locks {
+        if !*told {
+            *told = true;
+            emit(WaslEvent::DaemonWaitingForHolder {
+                lock: HomePath::new(&lock),
+            });
+            crate::diag::dev_line(format_args!(
+                "waiting for the process that holds {} (pid not known) to serve or let go",
+                lock.display()
+            ));
+        }
+        InstanceLock::wait_free(&lock).await.map_err(|e| {
+            EnsureError::Connect(ConnectError::Io(format!("{}: {e}", lock.display())))
+        })?;
+    }
+    Ok(())
 }
 
 /// Starts this build and reads its `daemon.info`; `None` when another start won (look again).

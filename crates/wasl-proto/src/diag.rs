@@ -143,6 +143,11 @@ wasit_diag::diag_events! {
         /// `update_required` or `failed`.
         #[diag(ev = "wasl.bridge.daemon")]
         BridgeDaemon { outcome: Code, error: Option<ErrorInfo> },
+        /// A start lost to a process holding the daemon's lock at `lock` that does not serve
+        /// its endpoint: the starter waits until that lock is released (recorded once per
+        /// wait; the holder's pid is not known, the lock file names nobody).
+        #[diag(ev = "wasl.daemon.waiting_for_holder")]
+        DaemonWaitingForHolder { lock: HomePath },
         /// `wasl bridge` started (the remote end of a hub link).
         #[diag(ev = "wasl.bridge.start")]
         BridgeStart { host_id: Ident, pid: u32, data: HomePath },
