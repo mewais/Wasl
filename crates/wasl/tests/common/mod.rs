@@ -27,6 +27,15 @@ use wasl_proto::*;
 
 pub const BOUND: Duration = Duration::from_secs(60);
 
+/// The machine key every test daemon runs under (`WASL_MACHINE_KEY`): each daemon has a root
+/// of its own, so its data directory is `<root>/machines/test`.
+pub const MACHINE_KEY: &str = "test";
+
+/// The hello of every test client: the daemon admits only clients that speak its protocol.
+pub fn hello(build: &str, host: &str, role: &str) -> Hello {
+    Hello::new(build, host, role).with_features([wasl_proto::daemon::CLIENT_FEATURE])
+}
+
 pub async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
     match tokio::time::timeout(BOUND, fut).await {
         Ok(v) => v,
@@ -81,7 +90,7 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         // Daemons and session shims (with their CLIs) started anywhere below this directory
         // outlive their starters on purpose: end them before their files go.
-        wasit_fake_cli::harness::stop_all_under(&self.0);
+        wasit_fake_cli::harness::stop_all_under_as(&self.0, hello("test", "cleanup", "cleanup"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -89,6 +98,10 @@ impl Drop for Scratch {
 /// One `wasl serve` process.
 pub struct Daemon {
     pub host: String,
+    /// The daemon's data root (`--root`).
+    pub root: PathBuf,
+    /// Its data directory (`<root>/machines/test`), also its runtime directory (`--run-dir`),
+    /// so sessions, sockets, diagnostics and the node journal are all under it.
     pub dir: PathBuf,
     child: Option<tokio::process::Child>,
     pub client: RuntimeClient,
@@ -101,33 +114,41 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn socket(&self) -> PathBuf {
-        self.dir.join("wasl.sock")
+        self.dir.join("daemon.sock")
+    }
+
+    /// `--root <root> --run-dir <dir>` of the daemon whose data directory is `dir`.
+    fn location(dir: &Path) -> Vec<String> {
+        let root = dir.ancestors().nth(2).expect("<root>/machines/<key>");
+        vec![
+            "--root".into(),
+            root.to_string_lossy().into_owned(),
+            "--run-dir".into(),
+            dir.to_string_lossy().into_owned(),
+        ]
     }
 
     fn args(host: &str, dir: &Path, real: bool) -> Vec<String> {
         if real {
-            return vec![
-                "--data".into(),
-                dir.to_string_lossy().into_owned(),
-                "--host-id".into(),
-                host.into(),
-            ];
+            return [Self::location(dir), vec!["--host-id".into(), host.into()]].concat();
         }
         let fake = fake().to_string_lossy().into_owned();
-        vec![
-            "--data".into(),
-            dir.to_string_lossy().into_owned(),
-            "--host-id".into(),
-            host.into(),
-            "--driver-bin".into(),
-            format!("claude={fake}"),
-            "--driver-env".into(),
-            "claude=WASIT_FAKE_PERSONA=claude".into(),
-            "--handshake-timeout-ms".into(),
-            "20000".into(),
-            "--stop-grace-ms".into(),
-            "500".into(),
+        [
+            Self::location(dir),
+            vec![
+                "--host-id".into(),
+                host.into(),
+                "--driver-bin".into(),
+                format!("claude={fake}"),
+                "--driver-env".into(),
+                "claude=WASIT_FAKE_PERSONA=claude".into(),
+                "--handshake-timeout-ms".into(),
+                "20000".into(),
+                "--stop-grace-ms".into(),
+                "500".into(),
+            ],
         ]
+        .concat()
     }
 
     pub async fn start(scratch: &Scratch, host: &str) -> Daemon {
@@ -161,17 +182,19 @@ impl Daemon {
         extra: &[&str],
         quiet: bool,
     ) -> Daemon {
-        let dir = scratch.0.join(host);
+        let root = scratch.0.join(host);
+        let dir = root.join("machines").join(MACHINE_KEY);
         std::fs::create_dir_all(&dir).unwrap();
         let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
         let child = Self::spawn(host, &dir, real, &extra, quiet).await;
         let client = RuntimeClient::connect_endpoint(
-            local_endpoint(&dir.join("wasl.sock")),
-            Hello::new("test", "test", "test"),
+            local_endpoint(&dir.join("daemon.sock")),
+            hello("test", "test", "test"),
         )
         .with_deadlines(Duration::from_secs(30), Duration::from_secs(30));
         Daemon {
             host: host.into(),
+            root,
             dir,
             child: Some(child),
             client,
@@ -196,7 +219,8 @@ impl Daemon {
         let mut cmd = tokio::process::Command::new(wasl_bin());
         cmd.arg("serve")
             .args(Self::args(host, dir, real))
-            .args(extra);
+            .args(extra)
+            .env("WASL_MACHINE_KEY", MACHINE_KEY);
         if quiet {
             cmd.env_remove("WASL_LOG");
         } else {
@@ -687,7 +711,7 @@ impl TestHub {
 
     /// A hub whose own requests (`host: None`, e.g. `wasl.supervisor.*`) are served by `local`.
     pub async fn start_with(daemons: &[&Daemon], local: Arc<dyn Service>) -> TestHub {
-        let mut cfg = HubConfig::new(Hello::new("test-hub", "hub", "hub"));
+        let mut cfg = HubConfig::new(hello("test-hub", "hub", "hub"));
         cfg.supervise.backoff.initial = Duration::from_millis(50);
         cfg.supervise.backoff.max = Duration::from_millis(400);
         // Forwarded calls carry the caller's deadline now (no hub-side cap), so none is set here.
@@ -715,7 +739,9 @@ impl TestHub {
         let argv = vec![
             wasl_bin().to_string_lossy().into_owned(),
             "bridge".into(),
-            "--data".into(),
+            "--root".into(),
+            d.root.to_string_lossy().into_owned(),
+            "--run-dir".into(),
             d.dir.to_string_lossy().into_owned(),
             "--host-id".into(),
             d.host.clone(),

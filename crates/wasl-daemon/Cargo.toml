@@ -1,0 +1,30 @@
+[package]
+name = "wasl-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Wasl host daemon core: layout, lifecycle, session runtime + Wasl node, and the part interface builds extend it with"
+
+[features]
+# `--panic-test <marker>`: the process panics with a message holding the marker once its
+# diagnostics are set up (tests/diag_panic.rs of the `wasl` package). Only that package's
+# dev-dependency on itself turns it on (through its own `panic-test` feature).
+panic-test = []
+
+[dependencies]
+wasl-proto = { workspace = true }
+wasl-node = { workspace = true }
+wasl-mcp = { workspace = true }
+wasit-core = { workspace = true }
+wasit-control = { workspace = true }
+wasit-runtime = { workspace = true }
+wasit-shim = { workspace = true }
+wasit-process = { workspace = true }
+wasit-diag = { workspace = true, features = ["tracing"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }

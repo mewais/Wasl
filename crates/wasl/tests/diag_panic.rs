@@ -23,7 +23,10 @@ fn marker() -> String {
 /// Runs `wasl <args> --panic-test <marker>` to its end.
 async fn run(args: &[&str], marker: &str, log: bool) -> Output {
     let mut cmd = tokio::process::Command::new(wasl_bin());
-    cmd.args(args).arg("--panic-test").arg(marker);
+    cmd.args(args)
+        .arg("--panic-test")
+        .arg(marker)
+        .env("WASL_MACHINE_KEY", MACHINE_KEY);
     if log {
         cmd.env("WASL_LOG", "info");
     } else {
@@ -75,7 +78,14 @@ fn assert_recorded_without_the_message(file: &Path, data: &Path, marker: &str, s
         format!("wasl panic test: {marker}").chars().count() as u64
     );
     assert!(p.get("static_text").is_none(), "{p}");
-    assert!(p["location"].as_str().unwrap().contains("main.rs:"), "{p}");
+    // The panic-test hook lives in the daemon core (wasl-daemon), not the binary's main.
+    assert!(
+        p["location"]
+            .as_str()
+            .unwrap()
+            .contains("wasl-daemon/src/diag.rs:"),
+        "{p}"
+    );
     let mut all = Vec::new();
     files(data, &mut all);
     for (path, bytes) in &all {
@@ -89,9 +99,26 @@ fn assert_recorded_without_the_message(file: &Path, data: &Path, marker: &str, s
 #[tokio::test]
 async fn a_daemon_panic_is_recorded_without_its_message() {
     let (s, m) = (Scratch::new(), marker());
-    let data = s.0.join("d");
-    let data_arg = data.to_string_lossy().into_owned();
-    let out = run(&["serve", "--data", &data_arg, "--host-id", "p"], &m, false).await;
+    let root = s.0.join("d");
+    let data = root.join("machines").join(MACHINE_KEY);
+    let (root_arg, data_arg) = (
+        root.to_string_lossy().into_owned(),
+        data.to_string_lossy().into_owned(),
+    );
+    let out = run(
+        &[
+            "serve",
+            "--root",
+            &root_arg,
+            "--run-dir",
+            &data_arg,
+            "--host-id",
+            "p",
+        ],
+        &m,
+        false,
+    )
+    .await;
     assert_eq!(out.status.code(), Some(101), "{out:?}");
     assert!(
         out.stderr.is_empty(),
@@ -110,10 +137,26 @@ async fn a_daemon_panic_is_recorded_without_its_message() {
 #[tokio::test]
 async fn a_bridge_panic_is_recorded_in_the_shared_file_without_its_message() {
     let (s, m) = (Scratch::new(), marker());
-    let data = s.0.join("d");
+    let root = s.0.join("d");
+    let data = root.join("machines").join(MACHINE_KEY);
     std::fs::create_dir_all(&data).unwrap();
-    let data_arg = data.to_string_lossy().into_owned();
-    let out = run(&["bridge", "--data", &data_arg, "--no-start"], &m, false).await;
+    let (root_arg, data_arg) = (
+        root.to_string_lossy().into_owned(),
+        data.to_string_lossy().into_owned(),
+    );
+    let out = run(
+        &[
+            "bridge",
+            "--root",
+            &root_arg,
+            "--run-dir",
+            &data_arg,
+            "--no-start",
+        ],
+        &m,
+        false,
+    )
+    .await;
     assert_eq!(out.status.code(), Some(101), "{out:?}");
     assert!(
         out.stderr.is_empty(),

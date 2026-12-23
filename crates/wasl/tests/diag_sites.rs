@@ -42,11 +42,14 @@ const OURS: &[(&str, usize, &str)] = &[
          `the_parse_error_of_a_journal_line_quotes_the_line`)",
     ),
     (
-        "crates/wasl/src/main.rs",
+        "crates/wasl-daemon/src/diag.rs",
         1,
-        "`RuntimeError` of `SessionManager::adopt_all`'s directory scan: only `io_err(\"read \
-         <sessions dir>\" | \"scan sessions\", e)`, an operation and the OS's reason (the same \
-         call `wasit-hostd` makes); a per-session adopt failure is `foreign`",
+        "`diag::ours`, the daemon's one site (moved from `crates/wasl/src/main.rs` with the \
+         daemon): its callers pass the `RuntimeError` of `SessionManager::adopt_all`'s directory \
+         scan (`io_err(\"read <sessions dir>\" | \"scan sessions\", e)`, an operation and the \
+         OS's reason), and the startup errors of the daemon's own steps (lock and bind errors \
+         naming its own paths, runtime configuration, mux registration, the session manager); \
+         a per-session adopt failure, the node's errors and anything a peer said are `foreign`",
     ),
 ];
 

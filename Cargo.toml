@@ -12,6 +12,7 @@ wasl-proto = { path = "crates/wasl-proto" }
 wasl-audit = { path = "crates/wasl-audit" }
 wasl-node = { path = "crates/wasl-node" }
 wasl-mcp = { path = "crates/wasl-mcp" }
+wasl-daemon = { path = "crates/wasl-daemon" }
 
 # Wasit: one pinned git source; local development overrides it with a `[patch]` in an
 # untracked `.cargo/config.toml` (see README.md).

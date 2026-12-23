@@ -3,10 +3,12 @@ name = "wasl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standalone Wasl host daemon: Wasit session runtime + Wasl node, MCP server, shim and bridge in one binary"
+description = "Standalone Wasl host daemon: the wasl-daemon core with no parts, MCP server, shim and bridge in one binary"
+build = "build.rs"
 
 [lib]
-name = "wasl_daemon"
+# Not `wasl`: a library and a binary of one name collide in `cargo doc`.
+name = "wasl_selftest"
 path = "src/lib.rs"
 
 [[bin]]
@@ -17,23 +19,21 @@ path = "src/main.rs"
 # `--panic-test <marker>` on any subcommand: panics with a message holding the marker once the
 # process's diagnostics are set up. For tests/diag_panic.rs; enabled by this package's
 # dev-dependency on itself below, so no build for use has it.
-panic-test = []
+panic-test = ["wasl-daemon/panic-test"]
 
 [dependencies]
-wasl-proto = { workspace = true }
-wasl-node = { workspace = true }
-wasl-mcp = { workspace = true }
-wasit-core = { workspace = true }
-wasit-control = { workspace = true }
-wasit-runtime = { workspace = true }
-wasit-shim = { workspace = true }
-wasit-process = { workspace = true }
-wasit-diag = { workspace = true, features = ["tracing"] }
-tokio = { workspace = true }
-serde_json = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+wasl-daemon = { workspace = true }
 
 [dev-dependencies]
+wasl-proto = { workspace = true }
+wasl-node = { workspace = true }
+wasit-core = { workspace = true }
+wasit-control = { workspace = true }
+wasit-shim = { workspace = true }
+wasit-process = { workspace = true }
+wasit-diag = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
 wasl = { path = ".", features = ["panic-test"] }
 wasl-mcp = { workspace = true }
 wasit-fake-cli = { workspace = true }

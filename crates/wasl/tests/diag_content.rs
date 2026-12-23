@@ -166,9 +166,11 @@ async fn no_content_in_any_diagnostics_file_or_stderr() {
 
     let s = Scratch::new();
     // Daemon `a` starts over a journal whose only line is unreadable and quotes a marker.
-    std::fs::create_dir_all(s.0.join("a/wasl")).unwrap();
+    std::fs::create_dir_all(s.0.join("a/machines").join(MACHINE_KEY).join("wasl")).unwrap();
     std::fs::write(
-        s.0.join("a/wasl/journal.ndjson"),
+        s.0.join("a/machines")
+            .join(MACHINE_KEY)
+            .join("wasl/journal.ndjson"),
         format!(
             "{{\"seq\":{},\"rev\":1,\"t\":1,\"rec\":\"topology_removed\",\"workstream\":\"w\"}}\n",
             serde_json::to_string(&journal.text).unwrap()
@@ -295,8 +297,11 @@ async fn no_content_in_any_diagnostics_file_or_stderr() {
     let status = within(
         "bridge exit",
         tokio::process::Command::new(wasl_bin())
-            .args(["bridge", "--no-start", "--data"])
+            .args(["bridge", "--no-start", "--root"])
+            .arg(&a.root)
+            .arg("--run-dir")
             .arg(&a.dir)
+            .env("WASL_MACHINE_KEY", MACHINE_KEY)
             .args(["--host-id", "a"])
             .env_remove("WASL_LOG")
             .stdin(Stdio::null())

@@ -108,6 +108,44 @@ wasit_diag::diag_events! {
         /// Termination signals cannot be handled: the daemon only stops when killed.
         #[diag(ev = "wasl.daemon.signal_handlers_failed", lvl = error)]
         DaemonSignalHandlersFailed {},
+        /// Another daemon of this machine holds (or is taking) the lock at `lock`: this one
+        /// exits without serving.
+        #[diag(ev = "wasl.daemon.lock_held")]
+        DaemonLockHeld { lock: HomePath },
+        /// A daemon was running at start; `verdict` is `may_replace`'s (`keep_*` /
+        /// `replace_*`), `running` the running daemon's core version.
+        #[diag(ev = "wasl.daemon.found_running")]
+        DaemonFoundRunning { running: Ident, verdict: Code },
+        /// A startup step failed and the daemon exits with `exit`.
+        #[diag(ev = "wasl.daemon.failed", lvl = error)]
+        DaemonFailed { stage: Code, exit: i32, error: ErrorInfo },
+        /// The readiness line could not be written (the starter has gone); the daemon serves.
+        #[diag(ev = "wasl.daemon.readiness_unwritten", lvl = warn)]
+        DaemonReadinessUnwritten { error: ErrorInfo },
+        /// A part was mounted (`ms` covers its `mount`).
+        #[diag(ev = "wasl.daemon.part_mounted")]
+        DaemonPartMounted { part: Code, ms: Ms },
+        /// The legacy flat layout or an earlier key of this machine was adopted.
+        #[diag(ev = "wasl.daemon.migrated")]
+        DaemonMigrated {
+            claimed: u32,
+            left: u32,
+            rehomed: u32,
+            stopped_daemon: bool,
+            foreign_daemon: bool,
+        },
+        /// A step of the adoption failed; what it would have moved stays where it was.
+        #[diag(ev = "wasl.daemon.migrate_failed", lvl = warn)]
+        DaemonMigrateFailed { step: Code, error: ErrorInfo },
+
+        // ── bridge and stop ────────────────────────────────────────────────
+        /// How a bridge got its daemon: `running`, `started`, `replaced`, `unavailable`,
+        /// `update_required` or `failed`.
+        #[diag(ev = "wasl.bridge.daemon")]
+        BridgeDaemon { outcome: Code, error: Option<ErrorInfo> },
+        /// `stop` ended: `stopped`, `not_running`, `unreachable` or `lock_error`.
+        #[diag(ev = "wasl.stop.end")]
+        StopEnd { outcome: Code, ms: Ms, error: Option<ErrorInfo> },
 
         // ── requests served by the node ────────────────────────────────────
         /// A state-changing `wasl.*` request was answered (reads and long polls are not

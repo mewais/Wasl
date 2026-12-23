@@ -290,7 +290,9 @@ impl WaslMcp {
     /// re-made after a daemon restart).
     pub fn new(args: &McpArgs) -> Self {
         let endpoint = local_endpoint(&args.socket);
-        let hello = Hello::new(BUILD, "wasl-mcp", "wasl-mcp");
+        // The daemon admits only clients that speak its daemon protocol (`CLIENT_FEATURE`).
+        let hello = Hello::new(BUILD, "wasl-mcp", "wasl-mcp")
+            .with_features([wasl_proto::daemon::CLIENT_FEATURE]);
         let link = Supervised::spawn(
             connector(move || {
                 let endpoint = endpoint.clone();

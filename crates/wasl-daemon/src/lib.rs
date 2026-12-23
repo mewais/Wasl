@@ -1,0 +1,389 @@
+//! The Wasl host daemon: a Wasit session runtime and a Wasl node behind one endpoint, its
+//! lifecycle (single instance, start, replace, stop) and its helper entries, as a library a
+//! binary runs with [`run`]. A build adds [`part::DaemonPart`]s (`wasl` adds none; Marsad adds
+//! its host and hub parts). Wasl never depends on Marsad: everything Marsad-specific comes in
+//! through parts.
+//!
+//! ```text
+//! <bin> serve    [--root <dir>] [--run-dir <dir>] [--socket <path>] [--host-id <id>] [options]
+//! <bin> bridge   [same] [--no-start]
+//! <bin> stop     [--root <dir>] [--run-dir <dir>] [--socket <path>]
+//! <bin> identity [same as serve]
+//! <bin> mcp      --socket <path> --session <id>
+//! <bin> shim     <wasit-shim arguments>
+//! <bin> <driver wrapper> …
+//! ```
+//!
+//! * `serve` runs the daemon (see `serve.rs` for its order, admission and shutdown). It prints
+//!   one JSON readiness line once it accepts connections; with another daemon serving it exits
+//!   with `wasit_control::EXIT_ANOTHER_INSTANCE` and prints nothing on stdout, unless that one
+//!   is strictly older (then it replaces it).
+//! * `bridge` pipes stdio to the daemon, first making sure one of this build or a newer one
+//!   runs (`client::ensure_daemon`, automatic policy); `--no-start` only looks.
+//! * `stop` asks the daemon to exit and waits until its lock is free.
+//! * `identity` prints the `daemon.info` this build would serve with these flags, without
+//!   starting anything (`client::identity_of_exe`).
+//! * `mcp` is the stdio MCP server an agent CLI launches (see `wasl-mcp`); `shim` the
+//!   per-session process holder; a driver's wrapper name runs that wrapper.
+//!
+//! Options: `--driver-bin <driver>=<path>`, `--driver-env <driver>=<KEY>=<VALUE>`
+//! (repeatable), `--handshake-timeout-ms N`, `--command-timeout-ms N`, `--stop-grace-ms N`,
+//! `--spawn-wait-ms N` (how long a spawn request waits for an unreachable supervisor),
+//! `--spawn-reattach-ms N` (how long an asking spawn request waits for its caller to come back),
+//! and each part's flags. An unknown flag is an error.
+
+pub mod client;
+pub mod layout;
+pub mod part;
+
+mod adopt;
+mod cli;
+mod diag;
+mod serve;
+mod service;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use wasit_control::{local_endpoint, Stopped};
+use wasit_diag::Code;
+use wasl_proto::daemon::{DaemonIdentity, PartIdentity, ReplacePolicy, ShutdownReason};
+use wasl_proto::diag::{emit, foreign, WaslEvent};
+
+pub use client::{ensure_daemon, identity_of_exe, probe, stop, EnsureError, EnsureSpec, Ensured};
+pub use layout::{default_root, machine_key, Layout, Legacy};
+pub use part::{
+    AlreadyClaimed, DaemonPart, FlagSpec, PartArgs, PartBuild, PartCtx, PartError, PartSpec,
+    Supervision, SupervisionClaim,
+};
+
+use cli::Options;
+use diag::Role;
+use serve::Built;
+
+/// The core's version: `DaemonIdentity::core`.
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A binary built on this daemon.
+pub struct DaemonBuild {
+    /// The binary's name, for messages.
+    pub name: &'static str,
+    /// The exact build id (`Hello::build`, `DaemonIdentity::build`).
+    pub build: String,
+    /// The Rust target triple the binary was built for.
+    pub target: &'static str,
+    /// The parts this binary offers, in registration order.
+    pub parts: Vec<PartSpec>,
+    /// Commands of the binary's own, tried for a command the core does not know:
+    /// `Some(exit)` when it handled it.
+    pub extra: fn(&str, &[String]) -> Option<ExitCode>,
+}
+
+/// Runs the command in this process's arguments (see the crate docs).
+pub fn run(build: DaemonBuild) -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let Some(cmd) = args.next() else {
+        return usage(&build);
+    };
+    if cmd == "shim" {
+        // Before anything else: the shim builds its own runtime, and its guard re-exec comes
+        // back through here with the same argv.
+        let rest: Vec<OsString> = args.collect();
+        let code = wasit_shim::run(rest);
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+    let rest: Vec<String> = match args.map(|a| a.into_string()).collect() {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!("{}: argument is not UTF-8: {bad:?}", build.name);
+            return ExitCode::from(2);
+        }
+    };
+    let Some(cmd) = cmd.to_str().map(str::to_owned) else {
+        return usage(&build);
+    };
+    // A driver's wrapper (the bridge of a Kilo session): the sessions this host starts launch it.
+    if let Some(code) = wasit_runtime::run_wrapper(&cmd, &rest) {
+        return code;
+    }
+    #[cfg(feature = "panic-test")]
+    let rest = diag::take_panic_test(rest);
+    diag::init_tracing();
+    if cmd == "mcp" {
+        // No sink (see `diag`), but the hook: a panic prints and records nothing unless a
+        // developer asked for stderr output.
+        wasit_diag::install_panic_hook(diag::developer());
+        diag::panic_point();
+        return wasl_mcp::run(&rest);
+    }
+    let known = matches!(cmd.as_str(), "serve" | "bridge" | "stop" | "identity");
+    if !known {
+        return (build.extra)(&cmd, &rest).unwrap_or_else(|| usage(&build));
+    }
+    let o = match Options::parse(&rest, &build.parts, cmd == "bridge") {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{}: {e}", build.name);
+            return usage(&build);
+        }
+    };
+    let built = if cmd == "stop" {
+        None
+    } else {
+        match build_parts(&build, &o) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("{}: {e}", build.name);
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{}: cannot start the runtime: {e}", build.name);
+            return ExitCode::from(1);
+        }
+    };
+    let code = match (cmd.as_str(), built) {
+        ("serve", Some(b)) => rt.block_on(serve::serve(b, o)),
+        ("bridge", Some(b)) => rt.block_on(bridge(b, o)),
+        ("identity", Some(b)) => rt.block_on(identity(b, o)),
+        _ => rt.block_on(stop_command(&build, o)),
+    };
+    if cmd == "bridge" {
+        // Dropped normally, as the standalone bridge always was: the runtime then waits for
+        // its blocking stdin reader, so a bridge whose daemon went away lives on until its
+        // dialer closes stdin. The dialing side relies on this: its link notices the loss by
+        // its own liveness check instead of redialling at once, and Wasit's supervised link
+        // parks after a few `bridge_unavailable` answers in a row — a daemon restarting
+        // (seconds) would otherwise leave the link parked. (tests/resilience.rs
+        // `sender_restart_mid_task_still_gets_the_result`.)
+        drop(rt);
+    } else {
+        // A lock wait may still block a thread of its own; the process is ending.
+        rt.shutdown_background();
+    }
+    code
+}
+
+fn usage(build: &DaemonBuild) -> ExitCode {
+    eprintln!(
+        "usage: {n} serve|bridge|stop|identity [--root <dir>] [--run-dir <dir>] [--socket <path>] [options] | {n} mcp --socket <path> --session <id> | {n} shim <args>",
+        n = build.name
+    );
+    ExitCode::from(2)
+}
+
+/// Builds the parts these options enable, and the identity they make.
+fn build_parts(build: &DaemonBuild, o: &Options) -> Result<Built, String> {
+    let mut parts: Vec<Arc<dyn DaemonPart>> = Vec::new();
+    let mut ids = BTreeMap::new();
+    for (spec, args) in build.parts.iter().zip(&o.parts) {
+        if let Some(p) = (spec.build)(args)? {
+            ids.insert(
+                spec.name.to_string(),
+                PartIdentity {
+                    version: spec.version.to_string(),
+                    satisfies: spec.satisfies.iter().map(|s| s.to_string()).collect(),
+                },
+            );
+            parts.push(Arc::from(p));
+        }
+    }
+    Ok(Built {
+        build: build.build.clone(),
+        identity: DaemonIdentity {
+            core: CORE_VERSION.to_string(),
+            build: build.build.clone(),
+            target: build.target.to_string(),
+            parts: ids,
+        },
+        parts,
+    })
+}
+
+async fn identity(built: Built, o: Options) -> ExitCode {
+    let layout = match o.layout() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("wasl: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let info = serve::info_without_serving(&built, &o, &layout).await;
+    match serde_json::to_string(&info) {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("wasl: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn bridge(built: Built, o: Options) -> ExitCode {
+    let code = bridge_inner(built, o).await;
+    diag::finish();
+    code
+}
+
+async fn bridge_inner(built: Built, o: Options) -> ExitCode {
+    let layout = match o.layout() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("wasl bridge: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // A short-lived process of the machine: its few records go to the shared file.
+    diag::start(Role::Bridge, &built.build, layout.diag());
+    diag::panic_point();
+    let hello = serve::client_hello(&built.build, &o.host_id());
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("wasl bridge: cannot locate the executable: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let spec = EnsureSpec {
+        layout: layout.clone(),
+        exe,
+        args: std::iter::once("serve".to_string())
+            .chain(o.raw.iter().cloned())
+            .map(OsString::from)
+            .collect(),
+        own: built.identity.clone(),
+        policy: ReplacePolicy::Automatic,
+        hello: hello.clone(),
+    };
+    let found = if o.no_start {
+        client::find_running(&layout, &hello)
+            .await
+            .map(|r| r.map(|(socket, _)| (socket, "running")))
+    } else {
+        client::ensure_daemon(spec.clone()).await.map(|e| {
+            let how = match e {
+                Ensured::Running(_) => "running",
+                Ensured::Started(_) => "started",
+                Ensured::Replaced { .. } => "replaced",
+            };
+            Some((std::path::PathBuf::from(&e.info().socket), how))
+        })
+    };
+    let socket = match found {
+        Ok(Some((socket, how))) => {
+            emit(WaslEvent::BridgeDaemon {
+                outcome: Code::st(how),
+                error: None,
+            });
+            socket
+        }
+        // `--no-start` and nothing runs: the bridge reports the daemon unavailable below.
+        Ok(None) => {
+            emit(WaslEvent::BridgeDaemon {
+                outcome: Code::st("unavailable"),
+                error: None,
+            });
+            layout.socket()
+        }
+        Err(e) => {
+            let outcome = match e {
+                EnsureError::UpdateRequired(_) => "update_required",
+                _ => "failed",
+            };
+            emit(WaslEvent::BridgeDaemon {
+                outcome: Code::st(outcome),
+                // What a running daemon or the OS said: code, length and fingerprint only.
+                error: Some(foreign(outcome, &e.to_string())),
+            });
+            eprintln!("wasl bridge: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let no_start = o.no_start;
+    // Called only when the daemon found above has gone before the bridge connected.
+    let start = move || async move {
+        if no_start {
+            return Err(std::io::Error::other(
+                "the daemon is not running (--no-start)",
+            ));
+        }
+        client::ensure_daemon(spec)
+            .await
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    };
+    match wasit_control::bridge(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        &local_endpoint(&socket),
+        start,
+        wasit_control::BridgeOptions::default(),
+    )
+    .await
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("wasl bridge: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn stop_command(build: &DaemonBuild, o: Options) -> ExitCode {
+    let layout = match o.layout() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{}: {e}", build.name);
+            return ExitCode::from(2);
+        }
+    };
+    diag::start(Role::Stop, &build.build, layout.diag());
+    let began = std::time::Instant::now();
+    let hello = serve::client_hello(&build.build, &o.host_id());
+    let mut sockets = vec![layout.socket()];
+    if layout.socket_override.is_none() {
+        // A daemon of an earlier build, when this daemon does not serve its alias.
+        sockets.extend(layout.legacy.as_ref().map(|l| l.socket.clone()));
+    }
+    let mut code = ExitCode::SUCCESS;
+    let mut outcome = "not_running";
+    let mut error = None;
+    for s in sockets {
+        match client::stop_at(&s, hello.clone(), ShutdownReason::Requested).await {
+            Ok(Stopped::Stopped) => {
+                outcome = "stopped";
+                println!("stopped");
+            }
+            Ok(Stopped::NotRunning) => {}
+            Err(e) => {
+                outcome = match e {
+                    wasit_control::StopError::Unreachable(_) => "unreachable",
+                    wasit_control::StopError::Lock(_) => "lock_error",
+                };
+                error = Some(foreign(outcome, &e.to_string()));
+                eprintln!("{}: {e}", build.name);
+                code = ExitCode::from(1);
+            }
+        }
+    }
+    if outcome == "not_running" {
+        println!("no daemon running");
+    }
+    emit(WaslEvent::StopEnd {
+        outcome: Code::st(outcome),
+        ms: diag::ms(began),
+        error,
+    });
+    diag::finish();
+    code
+}

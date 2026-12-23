@@ -1190,7 +1190,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing-subscriber",
  "wasit-control",
  "wasit-core",
  "wasit-diag",
@@ -1199,6 +1198,7 @@ dependencies = [
  "wasit-runtime",
  "wasit-shim",
  "wasl",
+ "wasl-daemon",
  "wasl-mcp",
  "wasl-node",
  "wasl-proto",
@@ -1213,6 +1213,28 @@ dependencies = [
  "serde_json",
  "tokio",
  "wasit-diag",
+ "wasl-proto",
+]
+
+[[package]]
+name = "wasl-daemon"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+ "wasit-control",
+ "wasit-core",
+ "wasit-diag",
+ "wasit-process",
+ "wasit-runtime",
+ "wasit-shim",
+ "wasl-mcp",
+ "wasl-node",
  "wasl-proto",
 ]
 

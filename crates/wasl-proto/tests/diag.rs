@@ -118,6 +118,92 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec![],
         ),
         (
+            WaslEvent::DaemonLockHeld { lock: path() },
+            "wasl.daemon.lock_held",
+            "info",
+            vec!["lock"],
+        ),
+        (
+            WaslEvent::DaemonFoundRunning {
+                running: id("0.2.0"),
+                verdict: Code::st("keep_same"),
+            },
+            "wasl.daemon.found_running",
+            "info",
+            vec!["running", "verdict"],
+        ),
+        (
+            WaslEvent::DaemonFailed {
+                stage: Code::st("listen"),
+                exit: 1,
+                error: err(),
+            },
+            "wasl.daemon.failed",
+            "error",
+            vec!["stage", "exit", "error"],
+        ),
+        (
+            WaslEvent::DaemonReadinessUnwritten { error: err() },
+            "wasl.daemon.readiness_unwritten",
+            "warn",
+            vec!["error"],
+        ),
+        (
+            WaslEvent::DaemonPartMounted {
+                part: Code::st("marsad.host"),
+                ms: Ms(3),
+            },
+            "wasl.daemon.part_mounted",
+            "info",
+            vec!["part", "ms"],
+        ),
+        (
+            WaslEvent::DaemonMigrated {
+                claimed: 1,
+                left: 0,
+                rehomed: 2,
+                stopped_daemon: false,
+                foreign_daemon: false,
+            },
+            "wasl.daemon.migrated",
+            "info",
+            vec![
+                "claimed",
+                "left",
+                "rehomed",
+                "stopped_daemon",
+                "foreign_daemon",
+            ],
+        ),
+        (
+            WaslEvent::DaemonMigrateFailed {
+                step: Code::st("move"),
+                error: err(),
+            },
+            "wasl.daemon.migrate_failed",
+            "warn",
+            vec!["step", "error"],
+        ),
+        (
+            WaslEvent::BridgeDaemon {
+                outcome: Code::st("failed"),
+                error: Some(err()),
+            },
+            "wasl.bridge.daemon",
+            "info",
+            vec!["outcome", "error"],
+        ),
+        (
+            WaslEvent::StopEnd {
+                outcome: Code::st("lock_error"),
+                ms: Ms(4),
+                error: Some(err()),
+            },
+            "wasl.stop.end",
+            "info",
+            vec!["outcome", "ms", "error"],
+        ),
+        (
             WaslEvent::Request {
                 method: Code::st("wasl.delegate"),
                 ms: Ms(3),

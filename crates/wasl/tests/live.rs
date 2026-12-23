@@ -35,7 +35,7 @@ async fn run(
     // A supervisor is attached in the product; here the test plays it (role "supervisor").
     let sup = wasit_runtime::RuntimeClient::connect_endpoint(
         wasit_control::local_endpoint(&d.socket()),
-        wasit_control::Hello::new("test", "test", "supervisor"),
+        hello("test", "test", "supervisor"),
     );
     sup.list().await.unwrap();
 

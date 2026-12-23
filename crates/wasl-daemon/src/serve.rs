@@ -1,0 +1,561 @@
+//! `serve`: the daemon itself.
+//!
+//! Order (each step only after the one before):
+//!
+//! 1. the starting lock, then the endpoint (`<run>/daemon.sock`) under its instance lock; a
+//!    daemon already serving it is replaced when it is strictly older (`may_replace`,
+//!    automatic policy), else this one exits with `EXIT_ANOTHER_INSTANCE`;
+//! 2. the legacy alias endpoint, when the default root is used (it holds the legacy daemon's
+//!    lock, so old clients reach this daemon; held ⇒ exit `EXIT_ANOTHER_INSTANCE`);
+//! 3. (S9, not yet) moving the legacy data directory into this layout;
+//! 4. adopting the flat layout and earlier machine keys (`adopt`);
+//! 5. the login environment, the session runtime (re-adopting its sessions) and the Wasl node;
+//! 6. the core mux: the runtime, its diagnostics, the node and `daemon.*`;
+//! 7. each part's `mount`, then 8. each part's `wrap`, in registration order;
+//! 9. the server, with admission; the node's supervision (a part's claim, else whoever
+//!    connects with a supervisor role);
+//! 10. the readiness line, then the starting lock is dropped;
+//! 11. serving both endpoints on the one server until a signal or `daemon.shutdown`.
+//!
+//! Shutdown: a replacement publishes `Restarting` on `daemon.events`; the listeners (and their
+//! locks) go first, so a successor may start; connections get a goodbye (`restarting` for a
+//! replacement, else `shutting_down`) within 2 s; the parts shut down in reverse order.
+//! Sessions are never stopped: their shims outlive daemons.
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+use wasit_control::{
+    bind_local_exclusive, codes, Admission, BindError, ConnConfig, ControlServer, Hello, Listener,
+    LockError, Readiness, RpcError, Service, ServiceMux, StartingLock, EXIT_ANOTHER_INSTANCE,
+    RESTARTING, UPDATE_REQUIRED,
+};
+use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
+use wasit_runtime::environment::{CaptureOptions, HostEnv};
+use wasit_runtime::{Discovery, DiscoveryConfig, RuntimeService, SessionManager};
+use wasl_node::{Node, NodeConfig, NodeService};
+use wasl_proto::daemon::{
+    may_replace, DaemonEvent, DaemonIdentity, DaemonInfo, ReplacePolicy, ShutdownReason, Verdict,
+    CLIENT_FEATURE,
+};
+use wasl_proto::diag::{count, emit, foreign, WaslEvent};
+
+use crate::cli::Options;
+use crate::client;
+use crate::diag::{self, Role};
+use crate::layout::Layout;
+use crate::part::{DaemonPart, PartCtx, Supervision};
+use crate::service::{DaemonService, Events, Stopper};
+
+/// How long connections get to close after their goodbye.
+const GOODBYE_GRACE: Duration = Duration::from_secs(2);
+
+/// One built daemon: its build id, identity and parts (in registration order).
+pub(crate) struct Built {
+    pub build: String,
+    pub identity: DaemonIdentity,
+    pub parts: Vec<Arc<dyn DaemonPart>>,
+}
+
+/// A startup step failed: recorded (content-free) and said on stderr — the daemon's log. The
+/// full error goes to stderr only for a developer (`WASL_LOG`): it may quote stored data.
+fn failed(
+    stage: &'static str,
+    exit: u8,
+    error: ErrorInfo,
+    full: impl std::fmt::Display,
+) -> ExitCode {
+    emit(WaslEvent::DaemonFailed {
+        stage: Code::st(stage),
+        exit: i32::from(exit),
+        error,
+    });
+    if diag::developer() {
+        eprintln!("wasl: startup failed at {stage}: {full}");
+    } else {
+        eprintln!("wasl: startup failed at {stage} (exit {exit}); see the diagnostics file");
+    }
+    ExitCode::from(exit)
+}
+
+/// Another daemon serves (or is starting): nothing on stdout (the start contract), a line on
+/// stderr.
+fn another(lock: &Path, words: impl std::fmt::Display) -> ExitCode {
+    diag::announce();
+    emit(WaslEvent::DaemonLockHeld {
+        lock: HomePath::new(lock),
+    });
+    eprintln!("wasl: {words}");
+    ExitCode::from(EXIT_ANOTHER_INSTANCE)
+}
+
+pub(crate) async fn serve(built: Built, o: Options) -> ExitCode {
+    let code = serve_until_stopped(built, o).await;
+    diag::finish();
+    code
+}
+
+async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
+    let layout = match o.layout() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("wasl: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = tokio::fs::create_dir_all(&layout.data).await {
+        eprintln!("wasl: cannot create {}: {e}", layout.data.display());
+        return ExitCode::from(1);
+    }
+    // Every role starts on the shared file; this one moves to `daemon.ndjson` with its lock.
+    diag::start(Role::Daemon, &built.build, layout.diag());
+    let cfg = match o.runtime_config(&layout, &built.build) {
+        Ok(c) => c,
+        Err(e) => return failed("config", 2, diag::ours("config", &e), e),
+    };
+    let host_id = o.host_id();
+    let hello = client_hello(&built.build, &host_id);
+    let socket = layout.socket();
+
+    // 1. The starting lock, then the endpoint.
+    let starting = match StartingLock::try_acquire(&socket).await {
+        Ok(s) => s,
+        Err(LockError::Held(p)) => return another(&p, "another daemon is starting"),
+        Err(e) => return failed("listen", 1, diag::ours("listen", &e), e),
+    };
+    let listener = match bind_or_replace(&socket, &built.identity, hello.clone()).await {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    // 2. The legacy alias.
+    let alias = match layout
+        .legacy
+        .as_ref()
+        .filter(|_| layout.socket_override.is_none())
+    {
+        None => None,
+        Some(l) => match bind_local_exclusive(&l.socket).await {
+            Ok(a) => Some(a),
+            Err(BindError::Lock(LockError::Held(p))) => {
+                return another(&p, "a daemon of an earlier build serves this machine")
+            }
+            Err(e) => return failed("listen_legacy", 1, diag::ours("listen", &e), e),
+        },
+    };
+    // Shared lock on the runtime directory for the daemon's life, so a temporary-directory
+    // cleaner cannot age away the sockets and locks it holds there (bound to this scope).
+    let _run_dir_guard = wasit_runtime::machine::hold_dir_guard(&layout.run);
+    diag::promote_to_daemon();
+    diag::announce();
+    emit(WaslEvent::DaemonStart {
+        host: Ident::new(&host_id),
+        data: HomePath::new(&layout.data),
+        socket: HomePath::new(&socket),
+    });
+    diag::panic_point();
+    // 3. The legacy data move is S9: until then the daemon always runs on this layout's data.
+    // 4. Adoption (not for a daemon on a hand-picked endpoint: it is not this machine's daemon).
+    if layout.socket_override.is_none() {
+        crate::adopt::run(&layout, &built.build).await;
+    }
+
+    // 5. Environment, sessions, node.
+    // The user's real environment (login shell), for everything this daemon starts; the setup
+    // file a csh/tcsh login is sourced from goes in this daemon's private runtime directory.
+    let env = HostEnv::new(CaptureOptions {
+        scratch_dir: Some(layout.run.clone()),
+        ..CaptureOptions::default()
+    });
+    env.refresh().await;
+    let mut cfg = cfg;
+    cfg.commands = env.commands();
+    let discovery = Discovery::new(DiscoveryConfig::from_runtime(&cfg));
+    let drivers = cfg.registry.clone();
+    let manager = match SessionManager::new(cfg).await {
+        Ok(m) => m,
+        Err(e) => return failed("sessions", 1, diag::ours("sessions", &e), e),
+    };
+    adopt_sessions(&manager).await;
+    let mut ncfg = NodeConfig::new(host_id.clone(), layout.data.join("wasl"));
+    if let Some(t) = o.spawn_wait {
+        ncfg.spawn_connect_wait = t;
+    }
+    if let Some(t) = o.spawn_reattach {
+        ncfg.spawn_reattach_grace = t;
+    }
+    let node = match Node::open(ncfg, manager.clone()).await {
+        // The node's journal is Wasl's task data: only a code, a length and a fingerprint.
+        Err(e) => return failed("node", 1, foreign(&e.code, &e.message), e),
+        Ok(n) => n,
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return failed("executable", 1, ErrorInfo::io(&e), e),
+    };
+
+    // 6. The core mux.
+    let token = CancellationToken::new();
+    let stopper = Stopper::new(token.clone());
+    let events = Events::new();
+    let core = DaemonService {
+        info: DaemonInfo {
+            identity: built.identity.clone(),
+            host_id: host_id.clone(),
+            machine: layout.machine.clone(),
+            data_dir: layout.data.display().to_string(),
+            pid: std::process::id(),
+            exe: exe.display().to_string(),
+            socket: socket.display().to_string(),
+            parts: Default::default(),
+        },
+        parts: built.parts.clone(),
+        stopper: stopper.clone(),
+        events: events.clone(),
+    };
+    let runtime = RuntimeService::new(
+        manager.clone(),
+        discovery.clone(),
+        host_id.clone(),
+        built.build.clone(),
+    )
+    .with_environment(env.clone());
+    let mux = ServiceMux::new()
+        .with(
+            wasit_runtime::wire::ROUTES.iter().copied(),
+            Arc::new(runtime),
+        )
+        .and_then(|m| {
+            m.with(
+                wasit_runtime::wire::DIAG_ROUTES.iter().copied(),
+                Arc::new(wasit_runtime::DiagService::new(manager.clone())),
+            )
+        })
+        .and_then(|m| {
+            m.with(
+                wasl_proto::ROUTES.iter().copied(),
+                Arc::new(NodeService::new(node.clone())),
+            )
+        })
+        .and_then(|m| m.with(crate::service::ROUTES.iter().copied(), Arc::new(core)));
+    let mut mux = match mux {
+        Ok(m) => m,
+        Err(e) => return failed("services", 1, diag::ours("services", &e), e),
+    };
+
+    // 7–8. The parts.
+    let supervision = Supervision::default();
+    let ctx_for = |part: &str| PartCtx {
+        layout: layout.clone(),
+        part_dir: layout.part_dir(part),
+        host_id: host_id.clone(),
+        identity: built.identity.clone(),
+        sessions: manager.clone(),
+        discovery: discovery.clone(),
+        drivers: drivers.clone(),
+        env: env.clone(),
+        node: node.clone(),
+        supervision: supervision.clone(),
+        exe: exe.clone(),
+        socket: socket.clone(),
+        diag_dir: layout.diag(),
+        shutdown: token.clone(),
+    };
+    for p in &built.parts {
+        let phase = Instant::now();
+        mux = match p.mount(&ctx_for(p.name()), mux).await {
+            Ok(m) => m,
+            Err(e) => return failed("part_mount", 1, e.reason, e.full),
+        };
+        emit(WaslEvent::DaemonPartMounted {
+            part: Code::new(p.name()),
+            ms: diag::ms(phase),
+        });
+    }
+    let mut root: Arc<dyn Service> = Arc::new(mux);
+    for p in &built.parts {
+        root = match p.wrap(&ctx_for(p.name()), root).await {
+            Ok(r) => r,
+            Err(e) => return failed("part_wrap", 1, e.reason, e.full),
+        };
+    }
+
+    // 9. The server.
+    let features = std::iter::once(CLIENT_FEATURE.to_string())
+        .chain(built.parts.iter().flat_map(|p| p.features()));
+    let server = ControlServer::new(
+        root,
+        Hello::new(built.build.clone(), host_id, "daemon")
+            .with_machine(layout.machine.clone())
+            .with_features(features),
+        ConnConfig::default(),
+    )
+    .with_admission(Arc::new(Gate {
+        parts: built.parts.clone(),
+    }));
+    match supervision.take() {
+        Some(claim) => {
+            node.attach_uplink(claim.uplink);
+            node.set_spawn_authority(claim.spawn_authority);
+            // The claiming part is the supervisor: handoffs always raise gates here.
+            node.set_supervisor_probe(Arc::new(|| true));
+        }
+        None => node.attach_server(&server),
+    }
+
+    // 10. Readiness.
+    let ready = Readiness {
+        ready: true,
+        pid: std::process::id(),
+        endpoint: socket.display().to_string(),
+        extra: serde_json::Map::from_iter([("build".to_string(), built.build.clone().into())]),
+    };
+    // Whoever started this daemon may have given up and closed the pipe by now. The daemon is
+    // healthy and serves anyway: that starter finds it by connecting.
+    if let Err(e) = wasit_control::write_readiness(&ready).await {
+        emit(WaslEvent::DaemonReadinessUnwritten {
+            error: ErrorInfo::io(&e),
+        });
+    }
+    drop(starting);
+    emit(WaslEvent::DaemonReady {
+        pid: std::process::id(),
+    });
+
+    // 11. Serve until stopped.
+    let (code, reason) = tokio::select! {
+        r = serve_all(&server, listener, alias) => match r {
+            Ok(()) => (ExitCode::SUCCESS, "serve_ended"),
+            Err(e) => {
+                eprintln!("wasl: serve failed: {e}");
+                (ExitCode::from(1), "serve_failed")
+            }
+        },
+        what = termination() => (ExitCode::SUCCESS, what),
+        _ = stopper.requested() => (ExitCode::SUCCESS, "request"),
+    };
+    // The listeners, and with them the instance locks, ended with the `select!` above: from
+    // here on a successor may start.
+    emit(WaslEvent::DaemonShutdown {
+        reason: Code::new(reason),
+    });
+    let goodbye = match stopper.reason() {
+        ShutdownReason::Replace { by } => {
+            events.publish(DaemonEvent::Restarting { by });
+            RpcError::new(RESTARTING, "the daemon is restarting as a newer build")
+        }
+        ShutdownReason::Requested => RpcError::new(codes::SHUTTING_DOWN, "server shutting down"),
+    };
+    token.cancel();
+    server.shutdown_with(goodbye, GOODBYE_GRACE).await;
+    for p in built.parts.iter().rev() {
+        p.shutdown().await;
+    }
+    code
+}
+
+/// The hello this daemon's own client calls (probing a running daemon) carry.
+pub(crate) fn client_hello(build: &str, host_id: &str) -> Hello {
+    Hello::new(build, host_id, "cli").with_features([CLIENT_FEATURE])
+}
+
+/// Binds `socket` under its instance lock. When a daemon holds it, that daemon is replaced if
+/// this build is strictly newer (it is asked to exit and its lock is waited for, then the bind
+/// is tried once more); otherwise this one exits with `EXIT_ANOTHER_INSTANCE`.
+async fn bind_or_replace(
+    socket: &Path,
+    own: &DaemonIdentity,
+    hello: Hello,
+) -> Result<impl Listener, ExitCode> {
+    let held = match bind_local_exclusive(socket).await {
+        Ok(l) => return Ok(l),
+        Err(BindError::Lock(LockError::Held(p))) => p,
+        Err(e) => return Err(failed("listen", 1, diag::ours("listen", &e), e)),
+    };
+    let running = match client::probe_at(socket, hello.clone()).await {
+        Ok(Some(info)) => info.identity,
+        // Holding the lock but not answering: it is on its way out or not a daemon of ours.
+        Ok(None) => return Err(another(&held, "another daemon holds this endpoint")),
+        Err(e) => {
+            return Err(another(
+                &held,
+                format!("another daemon holds this endpoint ({e})"),
+            ))
+        }
+    };
+    let verdict = may_replace(own, &running, ReplacePolicy::Automatic);
+    emit(WaslEvent::DaemonFoundRunning {
+        running: Ident::new(&running.core),
+        verdict: Code::st(verdict_code(&verdict)),
+    });
+    if let Verdict::Keep(_) = verdict {
+        return Err(another(
+            &held,
+            format!("a daemon ({}) is already running", describe(&running)),
+        ));
+    }
+    if let Err(e) =
+        client::stop_at(socket, hello, ShutdownReason::Replace { by: own.clone() }).await
+    {
+        return Err(failed("replace", 1, diag::ours("replace", &e), e));
+    }
+    match bind_local_exclusive(socket).await {
+        Ok(l) => Ok(l),
+        // Another start took it after the old daemon left: that one serves.
+        Err(BindError::Lock(LockError::Held(p))) => {
+            Err(another(&p, "another daemon started first"))
+        }
+        Err(e) => Err(failed("listen", 1, diag::ours("listen", &e), e)),
+    }
+}
+
+/// `core x.y.z [build …] parts a/1, b/2` for messages.
+fn describe(id: &DaemonIdentity) -> String {
+    let parts: Vec<String> = id
+        .parts
+        .iter()
+        .map(|(n, p)| format!("{n}/{}", p.version))
+        .collect();
+    if parts.is_empty() {
+        format!("core {}, build {}", id.core, id.build)
+    } else {
+        format!(
+            "core {}, build {}, parts {}",
+            id.core,
+            id.build,
+            parts.join(", ")
+        )
+    }
+}
+
+/// The verdict as a record code.
+fn verdict_code(v: &Verdict) -> &'static str {
+    use wasl_proto::daemon::{KeepWhy, ReplaceWhy};
+    match v {
+        Verdict::Keep(KeepWhy::Same) => "keep_same",
+        Verdict::Keep(KeepWhy::OlderCore) => "keep_older_core",
+        Verdict::Keep(KeepWhy::MissingPart(_)) => "keep_missing_part",
+        Verdict::Keep(KeepWhy::OlderPart(_)) => "keep_older_part",
+        Verdict::Keep(KeepWhy::Unordered) => "keep_unordered",
+        Verdict::Replace(ReplaceWhy::NewerCore) => "replace_newer_core",
+        Verdict::Replace(ReplaceWhy::NewerPart(_)) => "replace_newer_part",
+        Verdict::Replace(ReplaceWhy::AddsPart(_)) => "replace_adds_part",
+        Verdict::Replace(ReplaceWhy::DifferentBuild) => "replace_different_build",
+    }
+}
+
+/// Re-adopts the session runtime's sessions and records how it went.
+async fn adopt_sessions(manager: &SessionManager) {
+    match manager.adopt_all().await {
+        Ok(r) => {
+            emit(WaslEvent::DaemonAdopted {
+                running: count(r.running.len()),
+                finished: count(r.finished.len()),
+                errors: count(r.errors.len()),
+            });
+            for (dir, e) in r.errors {
+                emit(WaslEvent::DaemonAdoptError {
+                    session: Ident::new(
+                        &dir.file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    ),
+                    // The runtime's reason can quote a file of the session: size and
+                    // fingerprint only.
+                    error: foreign("adopt", &e),
+                });
+            }
+        }
+        // Only `io_err` of the runtime's directory scan: an operation and the OS's reason.
+        Err(e) => emit(WaslEvent::DaemonScanFailed {
+            error: diag::ours("scan", &e),
+        }),
+    }
+}
+
+/// Serves `main` and, when there is one, the legacy `alias` on the one server.
+async fn serve_all<L: Listener, A: Listener>(
+    server: &ControlServer,
+    main: L,
+    alias: Option<A>,
+) -> std::io::Result<()> {
+    match alias {
+        None => server.serve(main).await,
+        Some(a) => tokio::try_join!(server.serve(main), server.serve(a)).map(|_| ()),
+    }
+}
+
+/// Admission: each part in order, then the core, which requires the daemon protocol feature.
+struct Gate {
+    parts: Vec<Arc<dyn DaemonPart>>,
+}
+
+impl Admission for Gate {
+    fn admit(&self, client: &Hello) -> Result<(), RpcError> {
+        for p in &self.parts {
+            p.admit(client)?;
+        }
+        if client.features.iter().any(|f| f == CLIENT_FEATURE) {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                UPDATE_REQUIRED,
+                format!("update the Wasl client on {}", client.host_id.0),
+            ))
+        }
+    }
+}
+
+/// Which layout a daemon would serve, for `identity` (no daemon is started).
+pub(crate) async fn info_without_serving(
+    built: &Built,
+    o: &Options,
+    layout: &Layout,
+) -> DaemonInfo {
+    let mut info = DaemonInfo {
+        identity: built.identity.clone(),
+        host_id: o.host_id(),
+        machine: layout.machine.clone(),
+        data_dir: layout.data.display().to_string(),
+        pid: std::process::id(),
+        exe: std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        socket: layout.socket().display().to_string(),
+        parts: Default::default(),
+    };
+    for p in &built.parts {
+        info.parts.insert(p.name().to_string(), p.info().await);
+    }
+    info
+}
+
+#[cfg(unix)]
+async fn termination() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut t), Ok(mut i)) => tokio::select! {
+            _ = t.recv() => "SIGTERM",
+            _ = i.recv() => "SIGINT",
+        },
+        _ => {
+            emit(WaslEvent::DaemonSignalHandlersFailed {});
+            std::future::pending().await
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn termination() -> &'static str {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "ctrl-c",
+        Err(_) => {
+            emit(WaslEvent::DaemonSignalHandlersFailed {});
+            std::future::pending().await
+        }
+    }
+}
