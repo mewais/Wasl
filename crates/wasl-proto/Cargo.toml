@@ -15,4 +15,5 @@ serde_json = { workspace = true }
 wasit-core = { workspace = true }
 wasit-diag = { workspace = true }
 fastrand = { workspace = true }
+semver = "1"
 ts-rs = { version = "12", optional = true, features = ["serde-json-impl", "no-serde-warnings"] }

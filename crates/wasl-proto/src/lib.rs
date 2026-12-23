@@ -54,6 +54,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasit_core::{ChoiceText, GateChoice, GateChoiceKind, GateDecision, Usage};
 
+pub mod daemon;
 pub mod diag;
 pub mod end;
 pub mod spawn;
