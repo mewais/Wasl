@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use wasit_control::{CallContext, Cursor, EventStream, RpcError, Service};
 use wasl_proto::daemon::{
@@ -16,9 +16,6 @@ use crate::part::DaemonPart;
 
 /// The routes of [`DaemonService`].
 pub(crate) const ROUTES: &[&str] = &["daemon."];
-
-/// Live `daemon.events` frames waiting for a slow subscriber before it skips ahead.
-const EVENT_QUEUE: usize = 16;
 
 /// How the daemon is asked to stop, from any side (a `daemon.shutdown` request, a signal, a
 /// part): the first reason given wins.
@@ -58,18 +55,72 @@ impl Stopper {
     }
 }
 
-/// Publishes [`DaemonEvent`]s to live `daemon.events` subscribers (no replay).
+/// The `daemon.events` topic. Its one event, [`DaemonEvent::Restarting`], is also its last:
+/// the daemon is on its way out. [`Events::finish`] hands it to every live subscriber, ends
+/// their streams, and returns once each stream has been drained by its connection, so the
+/// frames leave before the connections' goodbye (a client that sees the stream end normally
+/// knows it was told). A subscription made after that gets the last event at once.
 #[derive(Clone)]
-pub(crate) struct Events(broadcast::Sender<DaemonEvent>);
+pub(crate) struct Events(Arc<EventsInner>);
+
+struct EventsInner {
+    /// The last event, once given: what a subscriber yields before its stream ends.
+    last: watch::Sender<Option<DaemonEvent>>,
+    /// Streams not yet drained to their end.
+    live: watch::Sender<usize>,
+}
+
+/// A subscriber's stream: waiting for the last event, or past it (the count kept until the
+/// connection asks for more, i.e. after it sent the event's frame).
+enum Sub {
+    Waiting(watch::Receiver<Option<DaemonEvent>>, Live),
+    Sent(Live),
+}
+
+/// Counts one stream as live until it is dropped (its connection drained it, or went away).
+struct Live(Arc<EventsInner>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.live.send_modify(|n| *n -= 1);
+    }
+}
 
 impl Events {
     pub(crate) fn new() -> Self {
-        Events(broadcast::channel(EVENT_QUEUE).0)
+        Events(Arc::new(EventsInner {
+            last: watch::Sender::new(None),
+            live: watch::Sender::new(0),
+        }))
     }
 
-    pub(crate) fn publish(&self, e: DaemonEvent) {
-        // No subscriber is not an error: the event is live only.
-        let _ = self.0.send(e);
+    /// Gives `last` to every subscriber and waits until each live stream has ended (see the
+    /// type's docs). Unbounded: the caller bounds it with its shutdown grace, since a
+    /// subscriber's connection may be stuck.
+    pub(crate) async fn finish(&self, last: DaemonEvent) {
+        let mut live = self.0.live.subscribe();
+        self.0.last.send_replace(Some(last));
+        // The sender lives in `self`: the wait ends only by the count reaching zero.
+        let _ = live.wait_for(|n| *n == 0).await;
+    }
+
+    fn stream(&self) -> EventStream {
+        self.0.live.send_modify(|n| *n += 1);
+        let live = Live(self.0.clone());
+        let last = self.0.last.subscribe();
+        futures::stream::unfold(Sub::Waiting(last, live), |sub| async move {
+            match sub {
+                Sub::Waiting(mut last, live) => {
+                    let event = last.wait_for(Option::is_some).await.ok()?.clone()?;
+                    let v = serde_json::to_value(&event).unwrap_or(Value::Null);
+                    Some((Ok((Cursor::from_u64(0), v)), Sub::Sent(live)))
+                }
+                // Polled again: the connection has sent the last frame. The stream ends and
+                // its `Live` count with it.
+                Sub::Sent(_live) => None,
+            }
+        })
+        .boxed()
     }
 }
 
@@ -127,20 +178,6 @@ impl Service for DaemonService {
         if topic != EVENTS {
             return Err(RpcError::topic_not_found(topic));
         }
-        let rx = self.events.0.subscribe();
-        let stream = futures::stream::unfold((rx, 0u64), |(mut rx, n)| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(e) => {
-                        let v = serde_json::to_value(&e).unwrap_or(Value::Null);
-                        return Some((Ok((Cursor::from_u64(n), v)), (rx, n + 1)));
-                    }
-                    // Live only: a subscriber that fell behind continues with the next event.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        });
-        Ok(stream.boxed())
+        Ok(self.events.stream())
     }
 }

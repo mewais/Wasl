@@ -7,7 +7,8 @@
 //!    automatic policy), else this one exits with `EXIT_ANOTHER_INSTANCE`;
 //! 2. the legacy alias endpoint, when the default root is used (it holds the legacy daemon's
 //!    lock, so old clients reach this daemon; held ⇒ exit `EXIT_ANOTHER_INSTANCE`);
-//! 3. (S9, not yet) moving the legacy data directory into this layout;
+//! 3. moving the legacy data directory into this layout (`data_move`; while a legacy shim
+//!    lives, or the rename fails, this run stays on the legacy data and runtime directories);
 //! 4. adopting the flat layout and earlier machine keys (`adopt`);
 //! 5. the login environment, the session runtime (re-adopting its sessions) and the Wasl node;
 //! 6. the core mux: the runtime, its diagnostics, the node and `daemon.*`;
@@ -45,6 +46,7 @@ use wasl_proto::diag::{count, emit, foreign, WaslEvent};
 
 use crate::cli::Options;
 use crate::client;
+use crate::data_move;
 use crate::diag::{self, Role};
 use crate::layout::Layout;
 use crate::part::{DaemonPart, PartCtx, Supervision};
@@ -103,23 +105,22 @@ pub(crate) async fn serve(built: Built, o: Options) -> ExitCode {
 }
 
 async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
-    let layout = match o.layout() {
+    let mut layout = match o.layout() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("wasl: {e}");
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = tokio::fs::create_dir_all(&layout.data).await {
-        eprintln!("wasl: cannot create {}: {e}", layout.data.display());
-        return ExitCode::from(1);
+    // While the legacy data move is undecided the data directory is not known yet: creating it
+    // (or the diagnostics in it) would decide the move. That one start records from step 3 on;
+    // what fails before it is said on stderr only.
+    let move_pending = data_move::pending(&layout);
+    if !move_pending {
+        if let Err(code) = open_data(&layout, &built.build).await {
+            return code;
+        }
     }
-    // Every role starts on the shared file; this one moves to `daemon.ndjson` with its lock.
-    diag::start(Role::Daemon, &built.build, layout.diag());
-    let cfg = match o.runtime_config(&layout, &built.build) {
-        Ok(c) => c,
-        Err(e) => return failed("config", 2, diag::ours("config", &e), e),
-    };
     let host_id = o.host_id();
     let hello = client_hello(&built.build, &host_id);
     let socket = layout.socket();
@@ -149,6 +150,17 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             Err(e) => return failed("listen_legacy", 1, diag::ours("listen", &e), e),
         },
     };
+    // 3. The legacy data move.
+    let moved = data_move::settle(&mut layout).await;
+    if move_pending {
+        if let Err(code) = open_data(&layout, &built.build).await {
+            return code;
+        }
+    }
+    let cfg = match o.runtime_config(&layout, &built.build) {
+        Ok(c) => c,
+        Err(e) => return failed("config", 2, diag::ours("config", &e), e),
+    };
     // Shared lock on the runtime directory for the daemon's life, so a temporary-directory
     // cleaner cannot age away the sockets and locks it holds there (bound to this scope).
     let _run_dir_guard = wasit_runtime::machine::hold_dir_guard(&layout.run);
@@ -159,8 +171,11 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         data: HomePath::new(&layout.data),
         socket: HomePath::new(&socket),
     });
+    data_move::record(&moved);
+    if !matches!(moved, data_move::Outcome::Own) {
+        crate::diag::dev_line(format_args!("legacy data: {moved:?}"));
+    }
     diag::panic_point();
-    // 3. The legacy data move is S9: until then the daemon always runs on this layout's data.
     // 4. Adoption (not for a daemon on a hand-picked endpoint: it is not this machine's daemon).
     if layout.socket_override.is_none() {
         crate::adopt::run(&layout, &built.build).await;
@@ -345,7 +360,7 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             }
         },
         what = termination() => (ExitCode::SUCCESS, what),
-        _ = stopper.requested() => (ExitCode::SUCCESS, "request"),
+        _ = requested_and_told(&stopper, &events) => (ExitCode::SUCCESS, "request"),
     };
     // The listeners, and with them the instance locks, ended with the `select!` above: from
     // here on a successor may start.
@@ -354,8 +369,7 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
     });
     crate::diag::dev_line(format_args!("shutting down ({reason})"));
     let goodbye = match stopper.reason() {
-        ShutdownReason::Replace { by } => {
-            events.publish(DaemonEvent::Restarting { by });
+        ShutdownReason::Replace { .. } => {
             RpcError::new(RESTARTING, "the daemon is restarting as a newer build")
         }
         ShutdownReason::Requested => RpcError::new(codes::SHUTTING_DOWN, "server shutting down"),
@@ -378,6 +392,30 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
     step(Code::st("exiting"));
     crate::diag::dev_line(format_args!("stopped"));
     code
+}
+
+/// Creates the data directory and installs the diagnostics sink in it (every role starts on
+/// the shared file; the daemon moves to `daemon.ndjson` once it holds its locks).
+async fn open_data(layout: &Layout, build: &str) -> Result<(), ExitCode> {
+    if let Err(e) = tokio::fs::create_dir_all(&layout.data).await {
+        eprintln!("wasl: cannot create {}: {e}", layout.data.display());
+        return Err(ExitCode::from(1));
+    }
+    diag::start(Role::Daemon, build, layout.diag());
+    Ok(())
+}
+
+/// A stop was requested; a replacement's `Restarting` has reached every `daemon.events`
+/// subscriber. Runs while the listeners still serve (they and their locks go when this
+/// returns), so the frames leave before the goodbye. The wait is bounded by the goodbye grace:
+/// a subscriber whose connection is stuck must not keep this daemon, and its successor, waiting.
+async fn requested_and_told(stopper: &Stopper, events: &Events) {
+    stopper.requested().await;
+    if let ShutdownReason::Replace { by } = stopper.reason() {
+        // Past the grace the goodbye goes out anyway; a subscriber not told sees it instead.
+        let _ = tokio::time::timeout(GOODBYE_GRACE, events.finish(DaemonEvent::Restarting { by }))
+            .await;
+    }
 }
 
 /// The hello this daemon's own client calls (probing a running daemon) carry.

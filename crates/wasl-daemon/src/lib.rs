@@ -38,6 +38,7 @@ pub mod part;
 
 mod adopt;
 mod cli;
+mod data_move;
 mod diag;
 mod serve;
 mod service;
