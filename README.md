@@ -11,22 +11,28 @@ here describes how this repo implements it.
 | Crate | Role |
 |---|---|
 | `wasl-proto` | Wire types and `wasl.*` method/topic names: agents, peers, topology (incl. `paused`), tasks, results, handoff decisions. `ts` feature → TypeScript (ts-rs). |
+| `wasl-daemon` | The machine daemon core: layout, instance lock and lifecycle, the session runtime and Wasl node behind one endpoint, admission, and the `DaemonPart` seam that a product's build adds its parts through. A binary runs it with `run(DaemonBuild)`. |
 | `wasl-node` | The embeddable node (one per host daemon): live topology, durable task engine, handoff gates, spawn requests (through a supervisor's `SpawnAuthority`), delivery, relay routing, safety limits, events. Serves `wasl.*` as a `wasit_control::Service`. |
 | `wasl-mcp` | The stdio MCP server an agent CLI launches (`list_peers`, `delegate`, `task_status`, `task_wait`, `task_cancel`, `consult`, `message`, `spawn_agent`, `dismiss_agent`); a thin client of the local daemon. `mcp_server_config()` produces the `AgentConfig` item that injects it. |
 | `wasl-audit` | Audit trail (JSON lines). |
-| `wasl` | Standalone binary: `serve` (Wasit runtime + Wasl node daemon), `bridge`, `mcp`, `shim`. |
+| `wasl` | Standalone binary: the `wasl-daemon` core with no parts. Commands: `serve`, `bridge`, `stop`, `identity`, `mcp`, `shim`. |
 
 ## Using it without Marsad
 
 ```sh
-wasl serve --data ~/.wasl &                       # one daemon per host
+wasl serve --root ~/.wasl --run-dir /tmp/wasl-run &   # one daemon per machine
 # create sessions with `sessions.create` (set `id` and inject
 # wasl_mcp::mcp_server_config(...) into `config.mcp_servers`),
 # push a topology with `wasl.topology.set`, answer handoff gates with `session.command`.
 ```
 
-A hub (any process running `wasit_control::Hub` with links that run `wasl bridge --data <dir>`
-on each host, usually over ssh) connects daemons on several machines. Without a supervisor
+`--root` is the data root (default `~/.wasl`; the machine's files are under
+`<root>/machines/<key>/`). `--run-dir` is the machine-local runtime directory for sockets and
+locks (default: the per-user runtime directory). `--data` is no longer accepted; an unknown flag is
+an error.
+
+A hub (any process running `wasit_control::Hub` with links that run `wasl bridge --root <dir>
+[--run-dir <dir>]` on each host, usually over ssh) connects daemons on several machines. Without a supervisor
 connected, handoffs over `ask` edges are approved through MCP elicitation, or denied when the
 client cannot ask. Spawning workers (`spawn_agent`) needs a supervisor that implements the spawn
 authority (`wasl.supervisor.*`, e.g. Marsad); standalone it answers "spawning is not available".

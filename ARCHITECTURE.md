@@ -6,11 +6,14 @@ only records how Wasl implements it and where it deviates.
 ## Shape
 
 ```
-agent CLI ──stdio MCP──▶ wasl mcp ──control socket──▶ host daemon
+agent CLI ──stdio MCP──▶ wasl mcp ──control socket──▶ machine daemon (wasl-daemon)
                                                      ├─ RuntimeService (wasit-runtime: sessions)
                                                      └─ NodeService    (wasl-node: wasl.*)
 host daemon A ◀──bridge──▶ hub (RoutingService) ◀──bridge──▶ host daemon B
 ```
+
+The daemon and its parts are described in "Daemon" below. The routing lines above describe the
+relay that is still in place; direct node-to-node links replace it in a later block.
 
 - **Addressing**: a peer is a session, `AgentId = "<host>/<session>"`.
 - **Topology** (`wasl.topology.set`, per workstream, versioned, idempotent) is pushed by the
@@ -85,6 +88,69 @@ host daemon A ◀──bridge──▶ hub (RoutingService) ◀──bridge─�
   gate raised before this existed carries no binding and keeps living until answered or
   withdrawn.
 
+## Daemon (`wasl-daemon`)
+
+The machine daemon is the `wasl-daemon` crate: a library that a binary runs with `run(DaemonBuild)`.
+A binary is the core plus the parts it lists. `wasl` lists none; `marsad-agent` lists `marsad.host`
+and `marsad.hub`. Wasl never depends on Marsad: a product's code enters only as parts. A machine
+runs one daemon, on one endpoint, `<run>/daemon.sock` (layout: Wasit ARCHITECTURE §4.2).
+
+- **Core.** One `ServiceMux` serves Wasit's `RuntimeService` (`host.info`, `sessions.*`,
+  `session.*`, …), `DiagService` (`diag.*`), the Wasl node (`wasl.*`) and `daemon.*`:
+  `daemon.info` returns the `DaemonInfo` (identity, host id, machine key, data directory, pid,
+  executable, socket, and each part's `info`); `daemon.shutdown` takes `requested` or
+  `replace{by}`; topic `daemon.events` (live only, no replay) carries `restarting{by}`.
+- **Parts** (`part.rs`). A `PartSpec` (name, version, `satisfies`, flags, `build`) is what a
+  binary lists. `build` returns the part when the daemon's flags enable it; each built part joins
+  the identity. A `DaemonPart` has `name`, `features`, `info`, `admit`, `mount` (adds its methods to
+  the mux), `wrap` (wraps the whole service, as the hub's routing does) and `shutdown`. Mount,
+  wrap and admission run in registration order; shutdown in reverse. Each part receives a
+  `PartCtx`: the layout, its own directory `<data>/parts/<name>/`, the sessions, the node, and a
+  `Supervision` claim (the node's uplink and spawn authority, at most one claimant).
+- **Identity and replacement.** `DaemonIdentity` is the core's semver, the build id, the target,
+  and the parts as name → {version, satisfies}. `wasl_proto::daemon::may_replace(new, running,
+  policy)` decides, first match wins: (1) a running part with no counterpart in the new identity
+  (by name or `satisfies`) → keep; (2) an older part or core → keep; (3) an unordered version
+  pair → keep under `Automatic`, replace under `Provisioning`; (4) a strictly newer part or core
+  → replace; (5) a part the running daemon lacks → replace; (6) all equal → keep, except under
+  `Provisioning` when the build id differs. `Automatic` is used by every start and client;
+  `Provisioning` by a hub that installs a helper. `marsad.host` satisfies `pre-identity` (builds
+  without identities), so a new `marsad-agent` replaces such a daemon, while plain `wasl` keeps a
+  Marsad daemon (rule 1) and never replaces one.
+- **Startup** (`serve.rs`, in order): (1) the starting lock, then the endpoint under its instance
+  lock; a running daemon that may be replaced is asked to stop and waited for, otherwise this one
+  exits with `EXIT_ANOTHER_INSTANCE`; (2) the legacy alias, when there is one; (3) the legacy data
+  move (`data_move.rs`); (4) adoption of the flat layout (`adopt.rs`); (5) the login environment,
+  the session runtime (re-adopting its sessions) and the node; (6) the core's methods; (7–8) each
+  part's `mount`, then `wrap`; (9) the server, with admission, and the node's supervision (the
+  claiming part's, else whoever connects with a supervisor role); (10) the readiness line, then
+  the starting lock is dropped; (11) both endpoints served until a signal or `daemon.shutdown`.
+  A failed step records a content-free `DaemonFailed` and exits non-zero.
+- **Admission** (Wasit ARCHITECTURE §4): before the server sends its hello, each part's `admit` in
+  order, then the core, which requires the client to carry feature `wasl.daemon/1`. A client
+  without it is refused with `update_required` and "update the Wasl client on <host>"; Marsad's
+  host part refuses clients of earlier Marsad builds first, with "update Marsad on <host>".
+- **Shutdown.** A replacement publishes `daemon.events` `restarting` before its listeners go (so
+  their locks are free for the successor); connections get a goodbye (`restarting`, or
+  `shutting_down`) within 2 s; the parts shut down in reverse order. Sessions are never stopped:
+  their shims outlive the daemon.
+- **Clients** (`client.rs`, used by `marsad-client` and `bridge`). `ensure_daemon` probes the
+  endpoint, then the legacy alias; with no daemon it starts one detached; with one running it
+  applies `may_replace`: keep and use it, or stop it (`daemon.shutdown` with `replace{by}`) and
+  start its own. `wasl bridge` ensures under `Automatic` (`--no-start` only probes). A foreground
+  `wasl serve` that finds a daemon exits with 3 unless it may replace it. `mcp`, `shim` and the
+  drivers' wrappers never start or replace a daemon.
+- **Commands and flags.** `serve`, `bridge`, `stop`, `identity` (the identity the binary would
+  serve with these flags; nothing is started), `mcp`, `shim`, and the binary's own. Core flags:
+  `--root` (default `~/.wasl`), `--run-dir`, `--socket`, `--host-id`, `--driver-bin`,
+  `--driver-env`, the timeout flags, and each part's flags. An unknown flag is an error; `--data`
+  is no longer accepted.
+- **Environment.** `WASL_MACHINE_KEY`, `WASL_NODE_HOSTNAME`, `WASL_RUNTIME_DIR` (layout overrides,
+  with no `MARSAD_*` fallback) and `WASL_LOG` (developer text on stderr; the diagnostics file is
+  unaffected). `wasl mcp` also reads `WASL_SOCKET` and `WASL_SESSION` when its flags are absent.
+- **Not yet** (later blocks): per-client identity and terminal ownership, node-to-node direct
+  links (`peer.sock`, the `links/` directory), pairing, and removal of the relay.
+
 ## Diagnostics
 
 Wasl logs status only (Wasit's `ARCHITECTURE.md` §9): ids, sizes, counts, timings, states and
@@ -116,7 +182,8 @@ back from the journal or the audit trail.
 ## Wasit additions made for Wasl
 
 - `wasit-runtime`: external gates (`raise_gate` / `resolve_gate`), `CreateSession::id`.
-- `wasit-control`: `Uplink`, `ControlServer::connection_changes`.
+- `wasit-control`: `Uplink`, `ControlServer::connection_changes`, `Admission` (`with_admission`),
+  and the `lifecycle` module (`start_detached`, `stop_daemon`, `Readiness`).
 - `wasit-core`: `GateRequest::Handoff`, `GateRequest::Spawn`, `McpServerConfig::trusted` (rendered per driver so the
   CLI does not prompt for Wasl's tools).
 
