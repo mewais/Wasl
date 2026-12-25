@@ -62,6 +62,18 @@ relay that is still in place; direct node-to-node links replace it in a later bl
   hub serves itself); the hub sets its own authority. No authority, or no supervisor reachable
   within `spawn_connect_wait`: `spawn_unavailable`. `list_peers` carries `spawnable` (hosts,
   drivers, models, remaining) from the authority.
+- **Node spawn authority and launch settings** (`wasl-proto/src/launch.rs`). A topology whose
+  `launch` is set (`LaunchSettings`: `spawn_policy` ask / always / deny, `handoffs_always_allow`,
+  `max_agents`, `max_depth`, allowed drivers, models and working-directory roots, member
+  defaults) makes the node itself the authority for that workstream's spawns on its host
+  (`TopologySpawnAuthority`, enabled by `Node::enable_local_launch(discovery, worker_mcp)`, which
+  every daemon's core calls): it checks each request against the settings, raises the spawn gate
+  under `ask`, and launches the worker through its own session manager with the daemon's Wasl
+  MCP front-end. What it launched is a `NodeMember` (request id, card, `spawned_by`, edge
+  policy, created time): owned and journaled by the node, part of the effective graph that
+  `wasl.topology.get` returns in `node_members`, and ignored in a pushed topology. A supervisor
+  adopts members by pushing peers that contain them; the workstream's removal ends them. A
+  topology without `launch` keeps the supervisor as the authority, as above.
 - **How a request ended** (`wasl-proto/src/end.rs`, the one vocabulary for spawn requests and
   handoff gates): an `End` (`EndCode` machine word, plus the supervisor's error code as `cause`
   for `refused` / `launch_failed`). A spawn's final state (`Failed{code, message, end}`, or
@@ -142,13 +154,24 @@ runs one daemon, on one endpoint, `<run>/daemon.sock` (layout: Wasit ARCHITECTUR
   drivers' wrappers never start or replace a daemon.
 - **Commands and flags.** `serve`, `bridge`, `stop`, `identity` (the identity the binary would
   serve with these flags; nothing is started), `mcp`, `shim`, and the binary's own. Core flags:
-  `--root` (default `~/.wasl`), `--run-dir`, `--socket`, `--host-id`, `--driver-bin`,
+  `--root` (default `~/.wasl`), `--run-dir`, `--socket`, `--host-id`, `--adopt-host-id`,
+  `--driver-bin`,
   `--driver-env`, the timeout flags, and each part's flags. An unknown flag is an error; `--data`
   is no longer accepted.
 - **Environment.** `WASL_MACHINE_KEY`, `WASL_NODE_HOSTNAME`, `WASL_RUNTIME_DIR` (layout overrides,
   with no `MARSAD_*` fallback) and `WASL_LOG` (developer text on stderr; the diagnostics file is
   unaffected). `wasl mcp` also reads `WASL_SOCKET` and `WASL_SESSION` when its flags are absent.
-- **Not yet** (later blocks): per-client identity and terminal ownership, node-to-node direct
+- **Host id** (`node_file.rs`). A daemon's host id is its own, kept in `<data>/node.json`
+  (`host_id`, beside the runtime's machine fields, which each owner rewrites keeping the others'):
+  the stored id wins; on a first start it is `--adopt-host-id` (what a replacing daemon is given:
+  the id of the daemon it replaces, so a replacement never renames the host), else `--host-id`,
+  else the machine's host name. A `--host-id` that differs from the stored id is ignored and
+  recorded. Nobody else imposes it: a hub learns it from the link's hello, and agents are
+  addressed by it (`AgentId.host`); Wasit's router resolves it to the link (Wasit ARCHITECTURE
+  §4.1). Two daemons sharing a data directory share the id: give one a fresh data directory.
+- **Clients.** Each client installation carries a client id in its hello (Wasit §4.1); the
+  node answers a repeated `wasl.task.decide` with `already_answered`.
+- **Not yet** (later blocks): node-to-node direct
   links (`peer.sock`, the `links/` directory), pairing, and removal of the relay.
 
 ## Diagnostics
