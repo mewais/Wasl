@@ -15,10 +15,15 @@
 //!   connection) when it has no route, reaches the wrong host, or runs out of backoff, and
 //!   waits for a new route or a retry;
 //! * both directions connected at once: the host whose id sorts first (bytes) keeps the link it
-//!   dialed, the other stops its own, so each pair ends with one connection.
+//!   dialed, the other stops its own, so each pair ends with one connection;
+//! * a shared ssh connection (an ssh master someone started at the host's [`master_path`]) is
+//!   the route tried first while it listens, and one appearing dials at once a wanted link
+//!   that is down: the master directory is watched (no polling), so a person who signs in by
+//!   hand unblocks a link that waits for a connection.
 
 mod dial;
 mod file;
+mod master;
 mod service;
 mod transport;
 mod view;
@@ -41,10 +46,11 @@ use wasl_proto::{LinkDirection, LinkStateView, LinkView, LinksEvent};
 
 use crate::node::{Node, PeerNeed, PeerNeeds};
 
+pub use dial::master_path;
 pub use transport::DirectTransport;
 
 use dial::Dialer;
-use file::LinkStore;
+pub(crate) use file::{check_host, LinkStore};
 use view::{dialed_view, view_codes, AttemptCode};
 
 /// Default first retry delay of a dialed link.
@@ -72,6 +78,9 @@ pub struct LinksConfig {
     pub local: String,
     /// Where link files live (`<data>/links`; one directory per host).
     pub dir: PathBuf,
+    /// Where shared ssh connections are looked for (`<run>/ssh`, machine-local; created `0700`
+    /// and watched by [`Links::start`]). See [`master_path`].
+    pub master_dir: PathBuf,
     /// The hello this node dials with (its `host_id` is `local`).
     pub hello: Hello,
     pub backoff: Backoff,
@@ -82,10 +91,16 @@ pub struct LinksConfig {
 }
 
 impl LinksConfig {
-    pub fn new(local: impl Into<String>, dir: impl Into<PathBuf>, hello: Hello) -> Self {
+    pub fn new(
+        local: impl Into<String>,
+        dir: impl Into<PathBuf>,
+        master_dir: impl Into<PathBuf>,
+        hello: Hello,
+    ) -> Self {
         LinksConfig {
             local: local.into(),
             dir: dir.into(),
+            master_dir: master_dir.into(),
             hello,
             backoff: link_backoff(LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX),
             route_timeout: Duration::from_secs(30),
@@ -114,6 +129,9 @@ enum Msg {
         host: String,
         reply: oneshot::Sender<LinkView>,
     },
+    /// Something appeared at `<master dir>/l-<hex>` (see [`master_path`]): an ssh master may
+    /// listen there now.
+    MasterAppeared { hex: String },
 }
 
 /// One host the actor knows.
@@ -153,7 +171,7 @@ impl Entry {
         self.sup_state = LinkState::Stopped;
     }
 
-    fn compute(&self, host: &str, inbound: bool, owed: u32) -> LinkView {
+    fn compute(&self, host: &str, inbound: bool, owed: u32, master: String) -> LinkView {
         let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
         let own = self
             .sup
@@ -171,6 +189,7 @@ impl Entry {
             host: host.to_string(),
             state,
             owed,
+            master_path: master,
         }
     }
 }
@@ -194,6 +213,9 @@ struct Shared {
     cmds: mpsc::UnboundedSender<Msg>,
     stop: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Watches [`LinksConfig::master_dir`] while the links run (`None` when the watch could
+    /// not start: recorded, and a master then only helps at the next dial).
+    master_watch: Mutex<Option<master::MasterWatch>>,
 }
 
 impl Shared {
@@ -223,14 +245,21 @@ impl Shared {
             .collect()
     }
 
+    fn master_path(&self, host: &str) -> String {
+        master_path(&self.cfg.master_dir, host)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// The view of `host` now (idle when the actor does not know it).
     fn view(&self, host: &str) -> LinkView {
         let owed = self.need(host).owed;
+        let master = self.master_path(host);
         match self.table().entries.get(host) {
             Some(e) => e
                 .view
                 .clone()
-                .unwrap_or_else(|| e.compute(host, self.inbound(host).is_some(), owed)),
+                .unwrap_or_else(|| e.compute(host, self.inbound(host).is_some(), owed, master)),
             None => LinkView {
                 host: host.to_string(),
                 state: if self.inbound(host).is_some() {
@@ -241,6 +270,7 @@ impl Shared {
                     LinkStateView::Idle
                 },
                 owed,
+                master_path: master,
             },
         }
     }
@@ -349,7 +379,7 @@ impl Shared {
                 }
                 continue;
             }
-            let view = e.compute(&host, inb, need.owed);
+            let view = e.compute(&host, inb, need.owed, self.master_path(&host));
             if e.view.as_ref() != Some(&view) {
                 if e.view.as_ref().map(is_up) != Some(is_up(&view)) {
                     routes_changed = true;
@@ -390,6 +420,22 @@ impl Shared {
                 }
                 self.reconcile();
                 let _ = reply.send(self.view(&host));
+            }
+            Msg::MasterAppeared { hex } => {
+                // A link that waits (parked or backing off) for the host of that master tries
+                // now, the ride first; one that is connected or connecting is left alone.
+                let t = self.table();
+                let found = t.entries.iter().find(|(h, _)| dial::master_hex(h) == hex);
+                if let Some((_, e)) = found {
+                    if let Some(s) = e.sup.as_ref().filter(|_| {
+                        !matches!(
+                            e.sup_state,
+                            LinkState::Connected { .. } | LinkState::Connecting { .. }
+                        )
+                    }) {
+                        s.reconnect_now();
+                    }
+                }
             }
         }
     }
@@ -445,10 +491,12 @@ impl Links {
         let dialer = Arc::new(Dialer {
             local: cfg.local.clone(),
             store: LinkStore::new(cfg.dir.clone()),
+            master_dir: cfg.master_dir.clone(),
             hello: cfg.hello.clone(),
             service: crate::service::peer_gate(node),
             route_timeout: cfg.route_timeout,
         });
+        let master_watch = master::MasterWatch::start(&cfg.master_dir, cmds.clone());
         let shared = Arc::new(Shared {
             cfg,
             dialer,
@@ -460,6 +508,7 @@ impl Links {
             cmds,
             stop: CancellationToken::new(),
             task: Mutex::new(None),
+            master_watch: Mutex::new(master_watch),
         });
         let task = tokio::spawn(run(shared.clone(), rx));
         *shared.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
@@ -470,6 +519,37 @@ impl Links {
     /// (the route attached before, e.g. the hub's) for a host with no link.
     pub fn transport(&self, relay: Option<Arc<dyn crate::PeerTransport>>) -> DirectTransport {
         DirectTransport::new(self.shared.clone(), relay)
+    }
+
+    /// This node's host id.
+    pub fn local(&self) -> &str {
+        &self.shared.cfg.local
+    }
+
+    /// Where a shared ssh connection to `host` is looked for (see [`master_path`]).
+    pub fn master_path(&self, host: &str) -> PathBuf {
+        master_path(&self.shared.cfg.master_dir, host)
+    }
+
+    /// Dials `host` now if its link is down (a parked or backing-off link tries at once, as
+    /// `wasl.link.retry` does); the view afterwards.
+    pub async fn kick(&self, host: &str) -> LinkView {
+        self.shared.kick(host).await
+    }
+
+    /// One dial of `host` over `route` (or the link's own routes) that is closed again at
+    /// once, as `wasl.link.test` does. Nothing is stored.
+    pub async fn test(
+        &self,
+        host: &str,
+        route: Option<wasl_proto::LinkRoute>,
+    ) -> wasl_proto::LinkTestOutcome {
+        self.shared.dialer.test(host, route).await
+    }
+
+    /// The link files (for the pairing, which keeps its keys next to them).
+    pub(crate) fn store(&self) -> &LinkStore {
+        &self.shared.dialer.store
     }
 
     /// The `wasl.links.*` / `wasl.link.*` methods and the `wasl.links` topic (for this node's own
@@ -490,6 +570,14 @@ impl Links {
     /// Stops the actor and every dial (bounded by each supervisor's own stop).
     pub async fn shutdown(&self) {
         self.shared.stop.cancel();
+        // No master can start a dial from here on.
+        drop(
+            self.shared
+                .master_watch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         let task = self
             .shared
             .task

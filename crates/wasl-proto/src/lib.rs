@@ -59,6 +59,7 @@ pub mod diag;
 pub mod end;
 pub mod launch;
 pub mod links;
+pub mod pair;
 pub mod spawn;
 pub use end::{bounded, End, EndCode, END_DETAIL_MAX};
 pub use launch::{LaunchSettings, MemberDefaults, NodeMember, SpawnPolicy};
@@ -67,6 +68,11 @@ pub use links::{
     LinkStateView, LinkStatusRequest, LinkTarget, LinkTestOutcome, LinkTestRequest, LinkView,
     LinksEvent, LinksStatus, NeedsConnectionCode, PeerOpen, PeerOpenLine, SetCandidatesRequest,
     SetConnectionRequest,
+};
+pub use pair::{
+    PairAcceptParams, PairAcceptResult, PairCreateParams, PairCreateResult, PairPinParams,
+    PairPinResult, PairRemoveParams, PairRemoveResult, PairStatus, PairStatusParams,
+    PairStatusResult,
 };
 pub use spawn::{
     is_spawn_refusal, spawn_choice, spawn_choices, spawn_gate, spawn_request_id, DismissAsk,
@@ -143,6 +149,9 @@ pub mod codes {
     /// A topology with an older version than the one in force.
     pub const STALE_TOPOLOGY: &str = "stale_topology";
     pub const IO: &str = "io";
+    /// A route that cannot work as it is configured (e.g. a cluster hop with several machines
+    /// serving the host); retrying does not change it.
+    pub const CONFIG: &str = "config";
     /// No spawn authority (supervisor) is attached: agents cannot spawn agents here.
     pub const SPAWN_UNAVAILABLE: &str = "spawn_unavailable";
     /// The workstream's spawn policy is "never", or the host / driver is not allowed.

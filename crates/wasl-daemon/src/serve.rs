@@ -38,8 +38,8 @@ use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
 use wasit_runtime::environment::{CaptureOptions, HostEnv};
 use wasit_runtime::{Discovery, DiscoveryConfig, RuntimeService, SessionManager};
 use wasl_node::{
-    link_backoff, peer_gate, Links, LinksConfig, Node, NodeConfig, NodeService,
-    LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
+    link_backoff, peer_gate, Links, LinksConfig, Node, NodeConfig, NodeService, PairConfig,
+    Pairing, LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
 };
 use wasl_proto::daemon::{
     may_replace, DaemonEvent, DaemonIdentity, DaemonInfo, ReplacePolicy, ShutdownReason, Verdict,
@@ -269,12 +269,29 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             ..ConnConfig::default()
         },
     );
-    let mut links_cfg = LinksConfig::new(host_id.clone(), layout.data.join("links"), peer_hello);
+    let mut links_cfg = LinksConfig::new(
+        host_id.clone(),
+        layout.data.join("links"),
+        layout.ssh_dir(),
+        peer_hello,
+    );
     links_cfg.backoff = link_backoff(
         o.link_backoff_initial.unwrap_or(LINK_BACKOFF_INITIAL),
         o.link_backoff_max.unwrap_or(LINK_BACKOFF_MAX),
     );
     let links = Links::start(links_cfg, &node, peer_server.clone());
+    // Pairing: the keys of this node's links and the line that lets another host's link in,
+    // whose forced command is this executable's peer bridge under this daemon's layout.
+    let pairing = {
+        let forced_exe = std::fs::canonicalize(&exe)
+            .map(|p| wasit_process::plain_path(&p))
+            .unwrap_or_else(|_| exe.clone());
+        let mut cfg = PairConfig::new(layout.data.join("links"), o.forced_command(&forced_exe));
+        cfg.authorized_keys = o.authorized_keys();
+        cfg.host_key_files = o.ssh_host_keys();
+        cfg.admin_keys = wasl_node::detect_admin_keys().await;
+        Pairing::new(cfg, links.clone())
+    };
 
     // 6. The core mux.
     let token = CancellationToken::new();
@@ -323,6 +340,12 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             m.with(
                 wasl_proto::links::LINK_ROUTES.iter().copied(),
                 links.service(),
+            )
+        })
+        .and_then(|m| {
+            m.with(
+                wasl_proto::pair::PAIR_ROUTES.iter().copied(),
+                pairing.service(),
             )
         })
         .and_then(|m| m.with(crate::service::ROUTES.iter().copied(), Arc::new(core)));

@@ -132,6 +132,9 @@ pub enum NeedsConnectionCode {
     Auth,
     /// The far host's key is unknown or changed.
     HostKey,
+    /// The route reached a cluster node of the host's shared home, which could not go on to
+    /// the host's own node without a prompt.
+    Hop,
 }
 
 /// Why a link gave up for a reason a new route does not fix by itself.
@@ -181,6 +184,10 @@ pub struct LinkView {
     pub state: LinkStateView,
     /// Node-to-node messages waiting for this host (deliveries, withdrawals, reports).
     pub owed: u32,
+    /// Where a shared ssh connection to this host is looked for: while an ssh master listens
+    /// at this path the link rides it first (and a master appearing there dials a link that
+    /// waits). Rides the full login of whoever started the master, not the pair key.
+    pub master_path: String,
 }
 
 /// An event of [`topics::LINKS`].
@@ -319,10 +326,11 @@ mod tests {
                 code: NeedsConnectionCode::NoCandidates,
             },
             owed: 2,
+            master_path: "/run/ssh/l-0".into(),
         };
         assert_eq!(
             serde_json::to_value(&v).unwrap(),
-            serde_json::json!({"host":"b","state":"needs_connection","code":"no_candidates","owed":2})
+            serde_json::json!({"host":"b","state":"needs_connection","code":"no_candidates","owed":2,"master_path":"/run/ssh/l-0"})
         );
         let e = LinksEvent::Changed {
             link: LinkView {
@@ -331,6 +339,7 @@ mod tests {
                     direction: LinkDirection::Inbound,
                 },
                 owed: 0,
+                master_path: String::new(),
             },
         };
         let j = serde_json::to_value(&e).unwrap();

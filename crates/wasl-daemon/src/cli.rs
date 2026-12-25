@@ -40,6 +40,16 @@ pub(crate) struct Options {
     /// `bridge --peer --from <A> [--to <B>]`: a direct link from host A's node, opened on the
     /// daemon's peer endpoint instead of its own (see [`PeerBridge`]).
     pub peer: Option<PeerBridge>,
+    /// `bridge --peer --forced`: the bridge is a pair key's forced command; what the dialer
+    /// asked for is in `SSH_ORIGINAL_COMMAND` (see [`forced_ask`]).
+    pub forced: bool,
+    /// `bridge --peer --hopped`: this bridge was started by a cluster node of the same shared
+    /// home on the way to the dialed host; it does not hop again.
+    pub hopped: bool,
+    /// `--authorized-keys <path>`: the `authorized_keys` accepted pair keys are written to.
+    pub authorized_keys: Option<PathBuf>,
+    /// `--ssh-host-key <path>` (repeatable): this machine's ssh host public keys.
+    pub ssh_host_keys: Vec<PathBuf>,
     /// `serve --link-backoff-initial <ms>`: the first retry delay of a dialed link (default 5 s).
     pub link_backoff_initial: Option<Duration>,
     /// `serve --link-backoff-max <ms>`: the longest retry delay of a dialed link; the link stops
@@ -66,12 +76,15 @@ impl Options {
         // The bridge's own flags first: they are not handed to the `serve` a bridge starts
         // (`raw` is everything else).
         let (mut peer, mut from, mut to) = (false, None, None);
+        let (mut forced, mut hopped) = (false, false);
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
                 "--no-start" if bridge => o.no_start = true,
                 "--peer" if bridge => peer = true,
+                "--forced" if bridge => forced = true,
+                "--hopped" if bridge => hopped = true,
                 "--from" | "--to" if bridge => {
                     let v = args
                         .get(i + 1)
@@ -94,6 +107,10 @@ impl Options {
             (false, None) if to.is_none() => None,
             (false, _) => return Err("--from and --to are for --peer".into()),
         };
+        if (forced || hopped) && o.peer.is_none() {
+            return Err("--forced and --hopped are for --peer".into());
+        }
+        (o.forced, o.hopped) = (forced, hopped);
         let raw = o.raw.clone();
         let mut it = raw.iter();
         while let Some(flag) = it.next() {
@@ -130,6 +147,8 @@ impl Options {
                 "--spawn-reattach-ms" => o.spawn_reattach = Some(ms(val()?)?),
                 "--link-backoff-initial" => o.link_backoff_initial = Some(ms(val()?)?),
                 "--link-backoff-max" => o.link_backoff_max = Some(ms(val()?)?),
+                "--authorized-keys" => o.authorized_keys = Some(PathBuf::from(val()?)),
+                "--ssh-host-key" => o.ssh_host_keys.push(PathBuf::from(val()?)),
                 other => {
                     let found = parts.iter().enumerate().find_map(|(i, p)| {
                         p.flags.iter().find(|f| f.name == other).map(|f| (i, f))
@@ -165,6 +184,53 @@ impl Options {
     pub(crate) fn helper_host_id(&self, layout: &Layout) -> String {
         self.host_identity(layout)
             .map_or_else(|_| crate::node_file::helper_host_id(layout), |i| i.host_id)
+    }
+
+    /// The `authorized_keys` accepted pair keys go to: `--authorized-keys`, else
+    /// [`AUTHORIZED_KEYS_ENV`], else the login's own (`None` without a home directory).
+    pub(crate) fn authorized_keys(&self) -> Option<PathBuf> {
+        self.authorized_keys
+            .clone()
+            .or_else(|| {
+                std::env::var_os(AUTHORIZED_KEYS_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(wasl_node::default_authorized_keys)
+    }
+
+    /// This machine's ssh host public keys: every `--ssh-host-key`, else the paths of
+    /// [`SSH_HOST_KEYS_ENV`] (the platform's path-list syntax), else the usual files.
+    pub(crate) fn ssh_host_keys(&self) -> Vec<PathBuf> {
+        if !self.ssh_host_keys.is_empty() {
+            return self.ssh_host_keys.clone();
+        }
+        match std::env::var_os(SSH_HOST_KEYS_ENV).filter(|v| !v.is_empty()) {
+            Some(v) => std::env::split_paths(&v).collect(),
+            None => wasl_node::default_host_key_files(),
+        }
+    }
+
+    /// The forced command of the pair keys this daemon accepts (without `--from`): `exe` (the
+    /// canonical path of this executable) running its peer bridge in `--forced` mode, with
+    /// `--root` and `--run-dir` only when this daemon was given them — a pair key's login may
+    /// have none of the environment that chose this daemon's layout, so the layout rides in the
+    /// command. The run directory is machine-local, but so is an `authorized_keys` line's use:
+    /// the line names this machine's daemon.
+    pub(crate) fn forced_command(&self, exe: &std::path::Path) -> Vec<String> {
+        let mut v = vec![
+            exe.to_string_lossy().into_owned(),
+            "bridge".into(),
+            "--peer".into(),
+            "--forced".into(),
+        ];
+        for (flag, path) in [("--root", &self.root), ("--run-dir", &self.run_dir)] {
+            if let Some(p) = path {
+                let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                v.extend([flag.to_string(), abs.to_string_lossy().into_owned()]);
+            }
+        }
+        v
     }
 
     /// The session runtime's configuration for `layout` under these options.
@@ -208,6 +274,54 @@ impl Options {
         }
         Ok(cfg)
     }
+}
+
+/// Environment override of the `authorized_keys` path (`--authorized-keys` wins).
+pub(crate) const AUTHORIZED_KEYS_ENV: &str = "WASL_AUTHORIZED_KEYS";
+/// Environment override of the ssh host public key files, as a path list (`--ssh-host-key`
+/// wins).
+pub(crate) const SSH_HOST_KEYS_ENV: &str = "WASL_SSH_HOST_KEYS";
+
+/// What the dialer of a forced bridge asked for, read from its `SSH_ORIGINAL_COMMAND`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForcedAsk {
+    /// The host the dialer means.
+    pub to: Option<String>,
+    /// The dialer is a cluster node's hop (`--hopped`).
+    pub hopped: bool,
+}
+
+/// Checks the command a pair key's login asked for (`original`, `SSH_ORIGINAL_COMMAND`; `None`
+/// for a login that asked for none) against the forced command's `--from` (`from`): it must be
+/// `<program> bridge --peer --from <from> [--to <host>]`, split on whitespace, with the program
+/// any single word (the dialer names its own path to Wasl). A cluster node's hop also says
+/// `--hopped` and its own `--root`/`--run-dir`; those are accepted and the layout ones ignored:
+/// the forced command already names this machine's layout, and the key's owner chose it.
+/// Anything else is refused, so the key can never run another command.
+pub(crate) fn forced_ask(original: Option<&str>, from: &str) -> Result<ForcedAsk, String> {
+    let refuse = || format!("this key runs only the Wasl peer bridge for {from}");
+    let words: Vec<&str> = original.unwrap_or("").split_whitespace().collect();
+    let [_program, "bridge", rest @ ..] = words.as_slice() else {
+        return Err(refuse());
+    };
+    let (mut peer, mut said_from, mut to, mut hopped) = (false, None, None, false);
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        match *w {
+            "--peer" if !peer => peer = true,
+            "--hopped" if !hopped => hopped = true,
+            "--from" if said_from.is_none() => said_from = Some(*it.next().ok_or_else(refuse)?),
+            "--to" if to.is_none() => to = Some(it.next().ok_or_else(refuse)?.to_string()),
+            "--root" | "--run-dir" => {
+                it.next().ok_or_else(refuse)?;
+            }
+            _ => return Err(refuse()),
+        }
+    }
+    if !peer || said_from != Some(from) {
+        return Err(refuse());
+    }
+    Ok(ForcedAsk { to, hopped })
 }
 
 #[cfg(test)]
@@ -262,6 +376,91 @@ mod tests {
         let e = Options::parse(&s(&["--data", "/x"]), &parts, false).unwrap_err();
         assert!(e.contains("--data"), "{e}");
         assert!(Options::parse(&s(&["--no-start"]), &parts, false).is_err());
+    }
+
+    #[test]
+    fn a_forced_bridge_takes_only_the_peer_bridge_for_its_host() {
+        let ok = |c: &str| forced_ask(Some(c), "a");
+        assert_eq!(
+            ok("wasl bridge --peer --from a --to b"),
+            Ok(ForcedAsk {
+                to: Some("b".into()),
+                hopped: false
+            })
+        );
+        assert_eq!(
+            ok("/opt/x/wasl  bridge --peer --from a"),
+            Ok(ForcedAsk {
+                to: None,
+                hopped: false
+            })
+        );
+        assert_eq!(
+            ok("/n1/wasl bridge --peer --hopped --from a --to b --root /r --run-dir /d"),
+            Ok(ForcedAsk {
+                to: Some("b".into()),
+                hopped: true
+            })
+        );
+        for bad in [
+            "",
+            "sh -c touch M",
+            "wasl serve",
+            "wasl bridge",
+            "wasl bridge --from a --to b",
+            "wasl bridge --peer --from c --to b",
+            "wasl bridge --peer --from a --to",
+            "wasl bridge --peer --from a --to b; rm -rf ~",
+            "wasl bridge --peer --from a --socket /x",
+            "wasl bridge --peer --from a --from a",
+            "bridge --peer --from a",
+        ] {
+            let e = ok(bad).unwrap_err();
+            assert_eq!(
+                e, "this key runs only the Wasl peer bridge for a",
+                "{bad:?}"
+            );
+        }
+        assert!(forced_ask(None, "a").is_err());
+    }
+
+    #[test]
+    fn pairing_flags_and_the_forced_command() {
+        let o = Options::parse(
+            &s(&[
+                "--authorized-keys",
+                "/k",
+                "--ssh-host-key",
+                "/h1",
+                "--ssh-host-key",
+                "/h2",
+                "--root",
+                "/r",
+            ]),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(o.authorized_keys(), Some(PathBuf::from("/k")));
+        assert_eq!(
+            o.ssh_host_keys(),
+            [PathBuf::from("/h1"), PathBuf::from("/h2")]
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            o.forced_command(std::path::Path::new("/bin/wasl")),
+            ["/bin/wasl", "bridge", "--peer", "--forced", "--root", "/r"]
+        );
+        let b = Options::parse(
+            &s(&["--peer", "--forced", "--hopped", "--from", "a"]),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(b.forced && b.hopped);
+        assert!(b.raw.is_empty(), "{:?}", b.raw);
+        assert!(Options::parse(&s(&["--forced"]), &[], true).is_err());
+        assert!(Options::parse(&s(&["--peer", "--forced", "--from", "a"]), &[], false).is_err());
     }
 
     #[test]

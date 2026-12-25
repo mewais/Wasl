@@ -313,6 +313,19 @@ wasit_diag::diag_events! {
         /// (`malformed`, `too_long`, `wrong_host`, `io`).
         #[diag(ev = "wasl.link.peer_refused", lvl = warn)]
         LinkPeerRefused { reason: Code },
+        /// The watch on the shared ssh connections' directory could not start: a master that
+        /// appears there helps a link only at its next dial.
+        #[diag(ev = "wasl.link.master_watch_failed", lvl = warn)]
+        LinkMasterWatchFailed { error: ErrorInfo },
+
+        // ── pairing ────────────────────────────────────────────────────────
+        /// A pairing step for `host` was done: `step` is `created`, `kept` (an existing key was
+        /// returned), `rotated`, `accepted`, `replaced`, `pinned` or `removed`.
+        #[diag(ev = "wasl.pair.step")]
+        PairStep { host: Ident, step: Code },
+        /// A pairing step for `host` failed with `code` (the method's error code).
+        #[diag(ev = "wasl.pair.failed", lvl = warn)]
+        PairFailed { host: Ident, step: Code, code: Code, error: ErrorInfo },
 
         // ── the MCP front-end ──────────────────────────────────────────────
         /// The MCP front-end could not report a handoff decision to the node. (Only recorded

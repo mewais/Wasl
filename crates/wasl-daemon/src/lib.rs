@@ -7,7 +7,7 @@
 //! ```text
 //! <bin> serve    [--root <dir>] [--run-dir <dir>] [--socket <path>] [--host-id <id>]
 //!                [--adopt-host-id <id>] [options]
-//! <bin> bridge   [same] [--no-start]
+//! <bin> bridge   [same] [--no-start] [--peer --from <host> [--to <host>] [--forced] [--hopped]]
 //! <bin> stop     [--root <dir>] [--run-dir <dir>] [--socket <path>]
 //! <bin> identity [same as serve]
 //! <bin> mcp      --socket <path> --session <id>
@@ -20,7 +20,12 @@
 //!   with `wasit_control::EXIT_ANOTHER_INSTANCE` and prints nothing on stdout, unless that one
 //!   is strictly older (then it replaces it).
 //! * `bridge` pipes stdio to the daemon, first making sure one of this build or a newer one
-//!   runs (`client::ensure_daemon`, automatic policy); `--no-start` only looks.
+//!   runs (`client::ensure_daemon`, automatic policy); `--no-start` only looks. `--peer` opens
+//!   the peer endpoint for a direct link from `--from` instead. `--forced` is a pair key's
+//!   forced command: the dialer's own command (`SSH_ORIGINAL_COMMAND`) must be that peer bridge
+//!   for the key's host, else the bridge ends with `not_bridge`. A peer bridge for a `--to` this
+//!   node is not hops, once, to the machine of the same shared root whose node is (see
+//!   `hop.rs`); `--hopped` marks the far end of such a hop.
 //! * `stop` asks the daemon to exit and waits until its lock is free.
 //! * `identity` prints the `daemon.info` this build would serve with these flags, without
 //!   starting anything (`client::identity_of_exe`).
@@ -38,7 +43,11 @@
 //! `--spawn-reattach-ms N` (how long an asking spawn request waits for its caller to come back),
 //! `--link-backoff-initial N` (first retry delay of a dialed direct link, ms; default 5000) and
 //! `--link-backoff-max N` (longest retry delay, ms; the link stops retrying once its next delay
-//! would exceed it; default 900000 = 15 min), and each part's flags. An unknown flag is an error.
+//! would exceed it; default 900000 = 15 min), `--authorized-keys <path>` (where accepted pair
+//! keys go; env `WASL_AUTHORIZED_KEYS`; default `~/.ssh/authorized_keys`), `--ssh-host-key
+//! <path>` (repeatable: this machine's ssh host public keys a pairing hands out; env
+//! `WASL_SSH_HOST_KEYS`, a path list; default `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key.pub`),
+//! and each part's flags. An unknown flag is an error.
 
 pub mod client;
 pub mod layout;
@@ -49,6 +58,7 @@ mod adopt;
 mod cli;
 mod data_move;
 mod diag;
+mod hop;
 mod serve;
 mod service;
 
@@ -284,11 +294,36 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
         pid: std::process::id(),
         data: HomePath::new(&layout.data),
     });
+    let mut peer = o.peer.clone();
+    let mut hopped = o.hopped;
+    // A pair key's forced command: what the dialer asked for is checked before anything else
+    // happens, and only the peer bridge for the key's own host goes on.
+    if o.forced {
+        let from = peer.as_ref().map_or("", |p| p.from.as_str());
+        let original = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+        match cli::forced_ask(original.as_deref(), from) {
+            Ok(ask) => {
+                if let Some(p) = peer.as_mut() {
+                    p.to = ask.to;
+                }
+                hopped |= ask.hopped;
+            }
+            Err(why) => return not_bridge(why).await,
+        }
+    }
     // A peer link that landed on another host than the one dialed: said before anything is
-    // started here, so the dialer parks the route instead of linking to the wrong node.
-    if let Some(to) = o.peer.as_ref().and_then(|p| p.to.as_deref()) {
-        if to != host_id {
-            return wrong_host(to, &host_id).await;
+    // started here, so the dialer parks the route instead of linking to the wrong node —
+    // unless this is another machine of the host's shared home, which hops on to it.
+    if let Some(p) = &peer {
+        if let Some(to) = p.to.as_deref().filter(|to| *to != host_id) {
+            if hopped {
+                return wrong_host(to, &host_id).await;
+            }
+            return match node_file::hosts_serving(&layout, to).as_slice() {
+                [] => wrong_host(to, &host_id).await,
+                [hostname] => hop::run(&o, &p.from, to, hostname).await,
+                many => hop_ambiguous(to, many).await,
+            };
         }
     }
     let hello = serve::client_hello(&built.build, &host_id);
@@ -376,7 +411,7 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
     };
     // A peer bridge opens the daemon's peer endpoint and says first who dials and whom it
     // means; the daemon serves it only the node-to-node methods.
-    let (endpoint, options) = match &o.peer {
+    let (endpoint, options) = match &peer {
         None => (socket, wasit_control::BridgeOptions::default()),
         Some(p) => (
             layout.peer_socket(),
@@ -463,6 +498,37 @@ async fn wrong_host(to: &str, here: &str) -> ExitCode {
         false,
         RpcError::new(codes::WRONG_HOST, format!("this is host {here}, not {to}")),
         "wrong_host",
+        None,
+    )
+    .await
+}
+
+/// Ends a forced bridge (a pair key's login) that was asked for something other than the peer
+/// bridge of its key's host: a `goodbye` with code `not_bridge`.
+async fn not_bridge(why: String) -> ExitCode {
+    use wasit_control::{codes, RpcError};
+    goodbye(
+        false,
+        RpcError::new(codes::NOT_BRIDGE, why),
+        "not_bridge",
+        None,
+    )
+    .await
+}
+
+/// Ends a peer bridge whose host is served by several other machines of this shared home: the
+/// hop cannot choose (`goodbye` with code `config`).
+async fn hop_ambiguous(to: &str, hostnames: &[String]) -> ExitCode {
+    goodbye(
+        false,
+        wasit_control::RpcError::new(
+            wasl_proto::codes::CONFIG,
+            format!(
+                "several machines of this shared home serve host {to} ({}): the hop cannot choose",
+                hostnames.join(", ")
+            ),
+        ),
+        "hop_ambiguous",
         None,
     )
     .await

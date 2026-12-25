@@ -19,3 +19,8 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 fastrand = { workspace = true }
 tokio-util = { workspace = true }
+wasit-process = { workspace = true }
+sha2 = "0.10"
+base64 = "0.22"
+# Watches the shared ssh connections' directory: a master appearing there dials a waiting link.
+notify = "8"

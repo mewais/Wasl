@@ -1,6 +1,7 @@
 //! Dialing a host: which routes a link tries and in what order, the command of each, and one
 //! connect over a route (bounded, with the far host checked).
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use wasit_control::{
 };
 use wasit_diag::{Code, Ident, Ms};
 use wasl_proto::diag::{emit, foreign, WaslEvent};
-use wasl_proto::{LinkCandidate, LinkFile, LinkRoute, LinkTestOutcome};
+use wasl_proto::{LinkCandidate, LinkFile, LinkRoute, LinkTarget, LinkTestOutcome};
 
 use super::file::LinkStore;
 use super::view::AttemptCode;
@@ -19,6 +20,9 @@ use super::view::AttemptCode;
 /// One route to a host, as the link tries it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Route {
+    /// The shared ssh connection at the host's master path, riding with `candidate`'s target
+    /// (see [`ride_candidate`]).
+    Ride { candidate: LinkCandidate },
     /// The user's own command; replaces every candidate.
     Custom(Vec<String>),
     /// A candidate (the one that worked last is tried first).
@@ -31,6 +35,7 @@ pub(crate) enum Route {
 impl Route {
     fn label(&self) -> &'static str {
         match self {
+            Route::Ride { .. } => "ride",
             Route::Custom(_) => "custom",
             Route::Candidate {
                 last_good: true, ..
@@ -40,13 +45,67 @@ impl Route {
     }
 }
 
-/// The routes of `file` in the order a link tries them: the custom command alone when there is
-/// one, else the last good candidate, then every other candidate in order.
-pub(crate) fn routes(file: &LinkFile) -> Vec<Route> {
-    if let Some(c) = &file.custom {
-        return vec![Route::Custom(c.clone())];
+/// The shared ssh connection to `host` is looked for at `<master_dir>/l-<16 hex of
+/// sha256(host)>`: a fixed, short name (a socket path has a small length limit) that a person or
+/// a tool can compute for a host id without asking this node.
+pub fn master_path(master_dir: &Path, host: &str) -> PathBuf {
+    master_dir.join(format!("l-{}", master_hex(host)))
+}
+
+/// The name part of [`master_path`] after `l-`.
+pub(crate) fn master_hex(host: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(host.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether an ssh master listens at `path` (a socket is there; a stale one fails its ride and
+/// the routes after it are tried).
+pub(crate) fn master_listening(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
     }
+    // OpenSSH for Windows has no shared connections.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The target a ride uses: the master decides where it goes, but ssh still needs a
+/// destination and the program to run there — those of the last good candidate, else the
+/// first candidate, else the host's key alias `wasl-<host>` running `wasl`.
+fn ride_candidate(host: &str, file: &LinkFile) -> LinkCandidate {
+    file.last_good
+        .clone()
+        .or_else(|| file.candidates.first().cloned())
+        .unwrap_or_else(|| LinkCandidate {
+            target: LinkTarget {
+                address: format!("wasl-{host}"),
+                ..LinkTarget::default()
+            },
+            program: "wasl".into(),
+        })
+}
+
+/// The routes of `file` to `host` in the order a link tries them: a ride on the shared
+/// connection first while one listens (`master_up`; someone signed in by hand, so it is the
+/// route that works now), then the custom command alone when there is one, else the last good
+/// candidate, then every other candidate in order.
+pub(crate) fn routes(host: &str, file: &LinkFile, master_up: bool) -> Vec<Route> {
     let mut v: Vec<Route> = Vec::new();
+    if master_up {
+        v.push(Route::Ride {
+            candidate: ride_candidate(host, file),
+        });
+    }
+    if let Some(c) = &file.custom {
+        v.push(Route::Custom(c.clone()));
+        return v;
+    }
     if let Some(g) = &file.last_good {
         v.push(Route::Candidate {
             candidate: g.clone(),
@@ -68,6 +127,8 @@ pub(crate) fn routes(file: &LinkFile) -> Vec<Route> {
 pub(crate) struct Dialer {
     pub local: String,
     pub store: LinkStore,
+    /// Where shared ssh connections are looked for (see [`master_path`]).
+    pub master_dir: PathBuf,
     pub hello: Hello,
     /// What the far node may call back over a link this node dialed.
     pub service: Arc<dyn Service>,
@@ -76,32 +137,57 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    /// The shared connection path of `host`.
+    pub fn master(&self, host: &str) -> PathBuf {
+        master_path(&self.master_dir, host)
+    }
+
+    /// The ssh target of `candidate` to `host`, with the pair key and pinned host keys of the
+    /// link by default.
+    fn target(&self, host: &str, t: &LinkTarget) -> SshTarget {
+        let dir = self.store.host_dir(host);
+        SshTarget {
+            address: t.address.clone(),
+            user: t.user.clone(),
+            port: t.port,
+            jump: t.jump.clone(),
+            identity_file: Some(
+                t.identity_file
+                    .clone()
+                    .unwrap_or_else(|| dir.join("id_ed25519").to_string_lossy().into_owned()),
+            ),
+            known_hosts_file: Some(
+                t.known_hosts_file
+                    .clone()
+                    .unwrap_or_else(|| dir.join("known_hosts").to_string_lossy().into_owned()),
+            ),
+            options: t.options.clone(),
+        }
+    }
+
     /// The command of `route` to `host`: ssh (or the custom command), then the far bridge.
     pub fn argv(&self, host: &str, route: &Route) -> Vec<String> {
+        let profile = SshProfile::PeerLink {
+            host_key_alias: format!("wasl-{host}"),
+        };
         let (mut argv, program) = match route {
             Route::Custom(c) => (c.clone(), "wasl".to_string()),
-            Route::Candidate { candidate, .. } => {
-                let t = &candidate.target;
-                let dir = self.store.host_dir(host);
-                let target =
-                    SshTarget {
-                        address: t.address.clone(),
-                        user: t.user.clone(),
-                        port: t.port,
-                        jump: t.jump.clone(),
-                        identity_file: Some(t.identity_file.clone().unwrap_or_else(|| {
-                            dir.join("id_ed25519").to_string_lossy().into_owned()
-                        })),
-                        known_hosts_file: Some(t.known_hosts_file.clone().unwrap_or_else(|| {
-                            dir.join("known_hosts").to_string_lossy().into_owned()
-                        })),
-                        options: t.options.clone(),
-                    };
-                let profile = SshProfile::PeerLink {
-                    host_key_alias: format!("wasl-{host}"),
-                };
+            Route::Candidate { candidate, .. } => (
+                ssh_argv(
+                    &self.target(host, &candidate.target),
+                    SshMode::Isolated,
+                    &profile,
+                ),
+                candidate.program.clone(),
+            ),
+            Route::Ride { candidate } => {
+                let control = self.master(host);
                 (
-                    ssh_argv(&target, SshMode::Isolated, &profile),
+                    ssh_argv(
+                        &self.target(host, &candidate.target),
+                        SshMode::Ride { control: &control },
+                        &profile,
+                    ),
                     candidate.program.clone(),
                 )
             }
@@ -118,9 +204,31 @@ impl Dialer {
         argv
     }
 
+    /// Why `route` is not dialed to `host` for want of a pair: a candidate that relies on a
+    /// default pair file (its key or its pinned host keys, when its target leaves that file
+    /// unset) while that file does not exist. `None` when the route may be dialed. Custom and
+    /// ride routes are never judged here.
+    ///
+    /// Such a route is skipped rather than dialed because ssh checks the host keys file first:
+    /// with a missing `known_hosts` it reports a host-key error, which would send a person to
+    /// the pin instead of to pairing again.
+    pub(crate) fn unpaired(&self, host: &str, route: &Route) -> Option<String> {
+        let Route::Candidate { candidate, .. } = route else {
+            return None;
+        };
+        let t = &candidate.target;
+        let dir = self.store.host_dir(host);
+        let key_missing = t.identity_file.is_none() && !dir.join("id_ed25519").is_file();
+        let pin_missing = t.known_hosts_file.is_none() && !dir.join("known_hosts").is_file();
+        (key_missing || pin_missing).then(|| {
+            format!("not paired with {host} (no pair key/pin); pair again or set a connection")
+        })
+    }
+
     /// One connect to `host` over `route`, recorded as an attempt with label `what`. Ends
     /// within the route bound; a far node that is not `host` is closed and refused as
-    /// `wrong_host`.
+    /// `wrong_host`. A route [`unpaired`](Self::unpaired) judges is not dialed: it fails as an
+    /// authentication need at once.
     async fn dial(
         &self,
         host: &str,
@@ -133,26 +241,37 @@ impl Dialer {
             route: Code::st(what),
         });
         let began = Instant::now();
-        let mut spec = CommandSpec::new(self.argv(host, route));
-        if let Some(a) = attempt {
-            spec = spec.traced(Ident::new(&format!("links:{host}")), a);
-        }
-        let mut opts = ClientOptions::new(self.hello.clone())
-            .service(self.service.clone())
-            .config(ConnConfig {
-                // A peer node is no client installation: what it stamps on frames is not
-                // trusted.
-                trust_frame_client: false,
-                ..ConnConfig::default()
-            });
-        opts.await_ready = true;
-        let r =
-            match tokio::time::timeout(self.route_timeout, CommandTransport::connect(&spec, opts))
+        let r = match self.unpaired(host, route) {
+            Some(detail) => Err(ConnectError::Command {
+                kind: CommandFailureKind::AuthNeeded,
+                exit_code: None,
+                stderr: detail,
+            }),
+            None => {
+                let mut spec = CommandSpec::new(self.argv(host, route));
+                if let Some(a) = attempt {
+                    spec = spec.traced(Ident::new(&format!("links:{host}")), a);
+                }
+                let mut opts = ClientOptions::new(self.hello.clone())
+                    .service(self.service.clone())
+                    .config(ConnConfig {
+                        // A peer node is no client installation: what it stamps on frames is
+                        // not trusted.
+                        trust_frame_client: false,
+                        ..ConnConfig::default()
+                    });
+                opts.await_ready = true;
+                match tokio::time::timeout(
+                    self.route_timeout,
+                    CommandTransport::connect(&spec, opts),
+                )
                 .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(ConnectError::Timeout),
-            };
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(ConnectError::Timeout),
+                }
+            }
+        };
         let r = r.and_then(|c| {
             let reached = c.remote_hello().host_id.0.clone();
             if reached == host {
@@ -205,7 +324,7 @@ impl Dialer {
                 )));
             }
         };
-        let routes = routes(&file);
+        let routes = routes(host, &file, master_listening(&self.master(host)));
         if routes.is_empty() {
             set(Some(AttemptCode::NoCandidates));
             // Parks the link (the supervisor never retries a command it cannot start) until a
@@ -271,7 +390,7 @@ impl Dialer {
                 last_good: false,
             }],
             None => match self.store.read(host).await {
-                Ok(f) => routes(&f),
+                Ok(f) => routes(host, &f, master_listening(&self.master(host))),
                 Err(e) => {
                     return LinkTestOutcome {
                         ok: false,
@@ -350,6 +469,7 @@ mod tests {
         Dialer {
             local: "a".into(),
             store: LinkStore::new("/links".into()),
+            master_dir: "/run/ssh".into(),
             hello: Hello::new("t", "a", "peer"),
             service: Arc::new(NoService),
             route_timeout: Duration::from_secs(1),
@@ -364,7 +484,7 @@ mod tests {
             custom: None,
             last_good: Some(y.clone()),
         };
-        let r = routes(&f);
+        let r = routes("b", &f, false);
         assert_eq!(r.len(), 2);
         assert_eq!(
             r[0],
@@ -382,10 +502,57 @@ mod tests {
         );
         f.custom = Some(vec!["ssh".into(), "h".into()]);
         assert_eq!(
-            routes(&f),
+            routes("b", &f, false),
             vec![Route::Custom(vec!["ssh".into(), "h".into()])]
         );
-        assert!(routes(&LinkFile::default()).is_empty());
+        assert!(routes("b", &LinkFile::default(), false).is_empty());
+    }
+
+    #[test]
+    fn a_listening_master_is_ridden_first_with_the_best_known_target() {
+        let (x, y) = (cand("x"), cand("y"));
+        let f = LinkFile {
+            candidates: vec![x.clone(), y.clone()],
+            custom: Some(vec!["my-ssh".into()]),
+            last_good: Some(y.clone()),
+        };
+        let r = routes("b", &f, true);
+        assert_eq!(r[0], Route::Ride { candidate: y });
+        assert_eq!(r[1], Route::Custom(vec!["my-ssh".into()]));
+        assert_eq!(r.len(), 2);
+        let only_first = LinkFile {
+            candidates: vec![x.clone()],
+            ..LinkFile::default()
+        };
+        assert_eq!(
+            routes("b", &only_first, true)[0],
+            Route::Ride { candidate: x }
+        );
+        let bare = routes("b", &LinkFile::default(), true);
+        assert_eq!(bare.len(), 1);
+        let d = dialer();
+        let s = d.argv("b", &bare[0]).join(" ");
+        assert!(s.contains("-o ControlMaster=no"), "{s}");
+        assert!(
+            s.contains(&format!("-o ControlPath={}", d.master("b").display())),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("-- wasl-b wasl bridge --peer --from a --to b"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_master_path_is_short_and_fixed_per_host() {
+        let p = master_path(Path::new("/run/ssh"), "b");
+        let name = p.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 2 + 16);
+        assert!(name.starts_with("l-"));
+        assert_eq!(p, master_path(Path::new("/run/ssh"), "b"));
+        assert_ne!(p, master_path(Path::new("/run/ssh"), "c"));
+        // sha256("b") = 3e23e816 0039594a …
+        assert_eq!(name, "l-3e23e8160039594a");
     }
 
     #[test]
@@ -415,5 +582,88 @@ mod tests {
             custom,
             ["my-ssh", "h", "wasl", "bridge", "--peer", "--from", "a", "--to", "b"]
         );
+    }
+
+    /// A fresh link directory for one test (removed by the test at its end).
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wasl-unpaired-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn dialer_in(dir: &Path) -> Dialer {
+        Dialer {
+            store: LinkStore::new(dir.to_path_buf()),
+            ..dialer()
+        }
+    }
+
+    #[test]
+    fn a_default_pair_file_that_is_missing_means_not_paired() {
+        let dir = scratch("predicate");
+        let d = dialer_in(&dir);
+        let plain = Route::Candidate {
+            candidate: cand("h"),
+            last_good: false,
+        };
+        let detail = d.unpaired("b", &plain).expect("no pair files: not paired");
+        assert_eq!(
+            detail,
+            "not paired with b (no pair key/pin); pair again or set a connection"
+        );
+        // Only one default file present is still missing the other.
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("b").join("id_ed25519"), "k").unwrap();
+        assert!(d.unpaired("b", &plain).is_some(), "no known_hosts");
+        std::fs::write(dir.join("b").join("known_hosts"), "p").unwrap();
+        assert_eq!(d.unpaired("b", &plain), None, "both present: dialed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_files_custom_and_ride_routes_are_not_judged() {
+        let dir = scratch("explicit");
+        let d = dialer_in(&dir);
+        let mut explicit = cand("h");
+        explicit.target.identity_file = Some("/keys/k".into());
+        explicit.target.known_hosts_file = Some("/keys/kh".into());
+        let explicit = Route::Candidate {
+            candidate: explicit,
+            last_good: false,
+        };
+        assert_eq!(d.unpaired("b", &explicit), None);
+        let custom = Route::Custom(vec!["my-ssh".into()]);
+        assert_eq!(d.unpaired("b", &custom), None);
+        let ride = Route::Ride {
+            candidate: cand("h"),
+        };
+        assert_eq!(d.unpaired("b", &ride), None);
+    }
+
+    #[tokio::test]
+    async fn a_route_without_its_pair_files_is_skipped_as_auth_and_the_link_says_so() {
+        let dir = scratch("skipped");
+        let d = dialer_in(&dir);
+        let route = Route::Candidate {
+            candidate: cand("h"),
+            last_good: false,
+        };
+        // The route is not dialed: it fails at once, as an authentication need.
+        let e = match d.dial("b", &route, "candidate", None).await {
+            Err(e) => e,
+            Ok(_) => panic!("a route without pair files must not connect"),
+        };
+        assert_eq!(AttemptCode::of(&e), AttemptCode::Auth);
+        // Every route skipped: the link parks as needing a connection (auth).
+        d.store
+            .update("b", move |f| f.candidates = vec![cand("h")])
+            .await
+            .unwrap();
+        let last = Mutex::new(None);
+        let attempt = Attempt::new(1);
+        let r = d.connect("b", &attempt, &last).await;
+        assert!(r.is_err(), "no route may connect");
+        assert_eq!(*last.lock().unwrap(), Some(AttemptCode::Auth));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,6 +15,9 @@ pub(crate) enum AttemptCode {
     NoCandidates,
     /// The route reached another host (parks).
     WrongHost,
+    /// The route reached a cluster node that could not hop on to the host without a prompt
+    /// (parks).
+    HopFailed,
     /// Worth retrying (the supervisor backs off; failing past the backoff means unreachable).
     Retryable,
     /// The far bridge could not reach its daemon (backs off, parks after a few in a row).
@@ -35,6 +38,8 @@ impl AttemptCode {
     pub fn of(e: &ConnectError) -> AttemptCode {
         match e {
             ConnectError::Refused(r) if r.code == codes::WRONG_HOST => AttemptCode::WrongHost,
+            ConnectError::Refused(r) if r.code == codes::HOP_FAILED => AttemptCode::HopFailed,
+            ConnectError::Refused(r) if r.code == wasl_proto::codes::CONFIG => AttemptCode::Config,
             ConnectError::Refused(r) if r.code == codes::BRIDGE_UNAVAILABLE => {
                 AttemptCode::BridgeUnavailable
             }
@@ -65,6 +70,7 @@ impl AttemptCode {
         match self {
             AttemptCode::NoCandidates => "no_candidates",
             AttemptCode::WrongHost => "wrong_host",
+            AttemptCode::HopFailed => "hop",
             AttemptCode::Retryable => "unreachable",
             AttemptCode::BridgeUnavailable => "bridge_unavailable",
             AttemptCode::Auth => "auth",
@@ -85,6 +91,9 @@ impl AttemptCode {
             },
             AttemptCode::WrongHost => NeedsConnection {
                 code: NeedsConnectionCode::WrongHost,
+            },
+            AttemptCode::HopFailed => NeedsConnection {
+                code: NeedsConnectionCode::Hop,
             },
             AttemptCode::Retryable => NeedsConnection {
                 code: NeedsConnectionCode::Unreachable,
@@ -188,6 +197,12 @@ mod tests {
             }
         );
         assert_eq!(
+            dialed_view(&failed(), Some(AttemptCode::HopFailed)),
+            LinkStateView::NeedsConnection {
+                code: NeedsConnectionCode::Hop
+            }
+        );
+        assert_eq!(
             dialed_view(&failed(), Some(AttemptCode::Spawn)),
             LinkStateView::Failed {
                 code: LinkFailedCode::Spawn
@@ -227,6 +242,11 @@ mod tests {
             AttemptCode::of(&refused(codes::WRONG_HOST)),
             AttemptCode::WrongHost
         );
+        assert_eq!(
+            AttemptCode::of(&refused(codes::HOP_FAILED)),
+            AttemptCode::HopFailed
+        );
+        assert!(!AttemptCode::HopFailed.backs_off());
         assert!(AttemptCode::of(&refused(codes::BRIDGE_UNAVAILABLE)).backs_off());
         assert!(AttemptCode::of(&ConnectError::Timeout).backs_off());
         let cmd = |kind| ConnectError::Command {

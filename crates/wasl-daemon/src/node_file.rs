@@ -167,6 +167,22 @@ pub fn write_node_file(layout: &Layout, host_id: &str) -> io::Result<()> {
     written
 }
 
+/// The host names of the other machines of `layout`'s shared root whose node serves
+/// `host_id` (from each `<root>/machines/<key>/node.json` but this machine's own), for a peer
+/// bridge that landed on a cluster node and must hop on to the host's own. Unreadable records
+/// are skipped: they cannot name the host.
+pub(crate) fn hosts_serving(layout: &Layout, host_id: &str) -> Vec<String> {
+    let machines = layout.root.join("machines");
+    let entries = std::fs::read_dir(&machines).into_iter().flatten().flatten();
+    entries
+        .filter(|e| e.file_name().to_str() != Some(layout.machine.as_str()))
+        .filter_map(|e| std::fs::read(e.path().join(NODE_FILE)).ok())
+        .filter_map(|bytes| serde_json::from_slice::<NodeRecord>(&bytes).ok())
+        .filter(|r| r.host_id.as_deref() == Some(host_id) && !r.hostname.is_empty())
+        .map(|r| r.hostname)
+        .collect()
+}
+
 /// The host id a helper (`bridge`, `stop`) announces: the stored one, else the host name.
 pub(crate) fn helper_host_id(layout: &Layout) -> String {
     stored_host_id(layout).unwrap_or_else(layout::node_hostname)
@@ -203,6 +219,32 @@ mod tests {
             ("h-1", HostIdSource::Stored, Some("other"))
         );
         assert!(resolve_host_id(&layout, Some("bad id".into()), None).is_err());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_machines_serving_a_host_are_found_but_this_one() {
+        let t = std::env::temp_dir().join(format!("wasl-node-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let at = |key: &str| {
+            Layout::resolve_with_machine(&t, Some(t.join(format!("run-{key}"))), key.into())
+                .unwrap()
+        };
+        let record = |key: &str, host: &str, hostname: &str| {
+            let d = t.join("machines").join(key);
+            std::fs::create_dir_all(&d).unwrap();
+            let body = serde_json::json!({"host_id": host, "hostname": hostname, "key": key});
+            std::fs::write(d.join(NODE_FILE), body.to_string()).unwrap();
+        };
+        record("k1", "b", "n1");
+        record("k2", "b", "n2");
+        record("k3", "c", "n3");
+        std::fs::create_dir_all(t.join("machines").join("k4")).unwrap();
+        assert_eq!(hosts_serving(&at("k1"), "b"), ["n2"]);
+        assert_eq!(hosts_serving(&at("k3"), "c"), Vec::<String>::new());
+        let mut both = hosts_serving(&at("k3"), "b");
+        both.sort();
+        assert_eq!(both, ["n1", "n2"]);
         let _ = std::fs::remove_dir_all(&t);
     }
 }

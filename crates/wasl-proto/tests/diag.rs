@@ -569,6 +569,32 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["reason"],
         ),
         (
+            WaslEvent::LinkMasterWatchFailed { error: err() },
+            "wasl.link.master_watch_failed",
+            "warn",
+            vec!["error"],
+        ),
+        (
+            WaslEvent::PairStep {
+                host: id("b"),
+                step: Code::st("pinned"),
+            },
+            "wasl.pair.step",
+            "info",
+            vec!["host", "step"],
+        ),
+        (
+            WaslEvent::PairFailed {
+                host: id("b"),
+                step: Code::st("pin"),
+                code: Code::st("auth"),
+                error: err(),
+            },
+            "wasl.pair.failed",
+            "warn",
+            vec!["host", "step", "code", "error"],
+        ),
+        (
             WaslEvent::McpDecisionReportFailed {
                 task: id("tabc"),
                 error: err(),

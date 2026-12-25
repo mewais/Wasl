@@ -41,6 +41,7 @@ mod journal;
 mod launch;
 mod links;
 mod node;
+mod pair;
 mod pump;
 mod service;
 mod spawn;
@@ -49,10 +50,14 @@ mod transport;
 
 pub use launch::{TopologySpawnAuthority, WorkerMcp};
 pub use links::{
-    link_backoff, DirectTransport, Links, LinksConfig, LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
+    link_backoff, master_path, DirectTransport, Links, LinksConfig, LINK_BACKOFF_INITIAL,
+    LINK_BACKOFF_MAX,
 };
 pub use node::{Node, NodeConfig, MAX_WAIT};
 pub use node::{PeerNeed, PeerNeeds};
+pub use pair::{
+    default_authorized_keys, default_host_key_files, detect_admin_keys, PairConfig, Pairing,
+};
 pub use service::{peer_gate, NodeService, PeerNodeService};
 pub use spawn::{SpawnAuthority, UplinkSpawnAuthority};
 pub use transport::{PeerTransport, RouteChanges, TransportError, UplinkTransport};
