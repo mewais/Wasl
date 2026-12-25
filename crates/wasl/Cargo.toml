@@ -32,6 +32,7 @@ wasit-control = { workspace = true }
 wasit-shim = { workspace = true }
 wasit-process = { workspace = true }
 wasit-diag = { workspace = true }
+wasit-testkit = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 wasl = { path = ".", features = ["panic-test"] }

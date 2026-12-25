@@ -1,6 +1,6 @@
 //! [`Node`]: topology, task engine API and recovery. See the crate docs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -74,6 +74,19 @@ impl NodeConfig {
 
 type SupervisorProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What this node needs from one other host (see [`Node::peer_needs`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerNeed {
+    /// An edge joins one of this node's agents and one of that host's (either direction).
+    pub edge: bool,
+    /// Node-to-node messages owed to that host: undelivered approved tasks, withdrawals to
+    /// forward, unreported states of tasks it sent.
+    pub owed: u32,
+}
+
+/// Every other host this node needs something from, by host id.
+pub type PeerNeeds = Arc<BTreeMap<String, PeerNeed>>;
+
 pub(crate) struct Inner {
     pub cfg: NodeConfig,
     pub sessions: SessionManager,
@@ -94,6 +107,9 @@ pub(crate) struct Inner {
     pub deadlines: Notify,
     /// Bumped when a transport is attached (the pump re-reads it).
     pub transport_gen: watch::Sender<u64>,
+    /// See [`Node::peer_needs`]; recomputed under the state lock whenever topology or a task's
+    /// persisted record changes.
+    pub needs: watch::Sender<PeerNeeds>,
 }
 
 /// One Wasl node per host daemon. Cheap to clone.
@@ -223,6 +239,7 @@ impl Node {
             }
         }
         st.queues = queues;
+        let needs = watch::channel(Arc::new(st.peer_needs(&cfg.host_id))).0;
         let node = Node {
             inner: Arc::new(Inner {
                 cfg,
@@ -238,6 +255,7 @@ impl Node {
                 kick: Notify::new(),
                 deadlines: Notify::new(),
                 transport_gen: watch::channel(0).0,
+                needs,
             }),
         };
         node.recover();
@@ -297,6 +315,30 @@ impl Node {
 
     pub fn audit(&self) -> &AuditLog {
         &self.inner.audit
+    }
+
+    /// What this node needs from each other host, kept current: whether an edge joins it and
+    /// how many messages it owes. Hosts it needs nothing from are absent.
+    pub fn peer_needs(&self) -> watch::Receiver<PeerNeeds> {
+        self.inner.needs.subscribe()
+    }
+
+    /// Recomputes [`Node::peer_needs`] from `st` (call under the lock, after the change).
+    pub(crate) fn refresh_needs(&self, st: &State) {
+        let now = st.peer_needs(self.host_id());
+        self.inner.needs.send_if_modified(|cur| {
+            if **cur == now {
+                return false;
+            }
+            *cur = Arc::new(now);
+            true
+        });
+    }
+
+    /// The route to other hosts attached now (see [`Node::attach_transport`]), e.g. to keep it
+    /// as the fallback of a transport that replaces it.
+    pub fn peer_transport(&self) -> Option<Arc<dyn PeerTransport>> {
+        self.transport()
     }
 
     /// Route node-to-node messages for other hosts through `transport`.
@@ -387,11 +429,12 @@ impl Node {
         r.rev = rev;
         r.p.updated_ms = now_ms();
         r.watch.send_replace(r.p.state.clone());
-        Some(
-            self.inner
-                .journal
-                .submit(rev, r.p.updated_ms, Rec::Out(Box::new(r.p.clone()))),
-        )
+        let ack = self
+            .inner
+            .journal
+            .submit(rev, r.p.updated_ms, Rec::Out(Box::new(r.p.clone())));
+        self.refresh_needs(st);
+        Some(ack)
     }
 
     pub(crate) fn persist_in(&self, st: &mut State, id: &TaskId) -> Option<Ack> {
@@ -399,11 +442,12 @@ impl Node {
         let r = st.inbound.get_mut(id)?;
         r.rev = rev;
         r.p.updated_ms = now_ms();
-        Some(
-            self.inner
-                .journal
-                .submit(rev, r.p.updated_ms, Rec::In(Box::new(r.p.clone()))),
-        )
+        let ack = self
+            .inner
+            .journal
+            .submit(rev, r.p.updated_ms, Rec::In(Box::new(r.p.clone())));
+        self.refresh_needs(st);
+        Some(ack)
     }
 
     pub(crate) async fn settle(&self, ack: Option<Ack>) {
@@ -471,6 +515,7 @@ impl Node {
                 Rec::Topology(Box::new(pushed))
             };
             acks.push(self.inner.journal.submit(rev, now_ms(), rec));
+            self.refresh_needs(&st);
             acks
         };
         for a in ack {
@@ -495,6 +540,7 @@ impl Node {
         if let Some(m) = st.members.get_mut(ws) {
             m.remove(agent);
         }
+        self.refresh_needs(st);
         let rev = st.next_rev();
         self.inner.journal.submit(
             rev,
@@ -512,6 +558,7 @@ impl Node {
             .entry(ws.to_string())
             .or_default()
             .insert(m.card.agent.to_string(), m.clone());
+        self.refresh_needs(st);
         let rev = st.next_rev();
         self.inner.journal.submit(
             rev,

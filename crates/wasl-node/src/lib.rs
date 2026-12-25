@@ -39,6 +39,7 @@ mod diag;
 mod gate;
 mod journal;
 mod launch;
+mod links;
 mod node;
 mod pump;
 mod service;
@@ -47,7 +48,11 @@ mod state;
 mod transport;
 
 pub use launch::{TopologySpawnAuthority, WorkerMcp};
+pub use links::{
+    link_backoff, DirectTransport, Links, LinksConfig, LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
+};
 pub use node::{Node, NodeConfig, MAX_WAIT};
-pub use service::NodeService;
+pub use node::{PeerNeed, PeerNeeds};
+pub use service::{peer_gate, NodeService, PeerNodeService};
 pub use spawn::{SpawnAuthority, UplinkSpawnAuthority};
-pub use transport::{PeerTransport, TransportError, UplinkTransport};
+pub use transport::{PeerTransport, RouteChanges, TransportError, UplinkTransport};

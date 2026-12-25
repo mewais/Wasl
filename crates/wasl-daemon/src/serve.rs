@@ -37,7 +37,10 @@ use wasit_control::{
 use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
 use wasit_runtime::environment::{CaptureOptions, HostEnv};
 use wasit_runtime::{Discovery, DiscoveryConfig, RuntimeService, SessionManager};
-use wasl_node::{Node, NodeConfig, NodeService};
+use wasl_node::{
+    link_backoff, peer_gate, Links, LinksConfig, Node, NodeConfig, NodeService,
+    LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
+};
 use wasl_proto::daemon::{
     may_replace, DaemonEvent, DaemonIdentity, DaemonInfo, ReplacePolicy, ShutdownReason, Verdict,
     CLIENT_FEATURE,
@@ -253,6 +256,26 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         );
     }
 
+    // The direct links: the peer endpoint's server (node-to-node methods only, each checked
+    // against the dialing host) and the links that dial and track other hosts.
+    let peer_hello = Hello::new(built.build.clone(), host_id.clone(), "peer")
+        .with_machine(layout.machine.clone());
+    let peer_server = ControlServer::new(
+        peer_gate(&node),
+        peer_hello.clone(),
+        ConnConfig {
+            // A peer node is no client installation: what it stamps on frames is not trusted.
+            trust_frame_client: false,
+            ..ConnConfig::default()
+        },
+    );
+    let mut links_cfg = LinksConfig::new(host_id.clone(), layout.data.join("links"), peer_hello);
+    links_cfg.backoff = link_backoff(
+        o.link_backoff_initial.unwrap_or(LINK_BACKOFF_INITIAL),
+        o.link_backoff_max.unwrap_or(LINK_BACKOFF_MAX),
+    );
+    let links = Links::start(links_cfg, &node, peer_server.clone());
+
     // 6. The core mux.
     let token = CancellationToken::new();
     let stopper = Stopper::new(token.clone());
@@ -294,6 +317,12 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             m.with(
                 wasl_proto::ROUTES.iter().copied(),
                 Arc::new(NodeService::new(node.clone())),
+            )
+        })
+        .and_then(|m| {
+            m.with(
+                wasl_proto::links::LINK_ROUTES.iter().copied(),
+                links.service(),
             )
         })
         .and_then(|m| m.with(crate::service::ROUTES.iter().copied(), Arc::new(core)));
@@ -361,6 +390,19 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         }
         None => node.attach_server(&server),
     }
+    // Node-to-node messages go over the direct links; the route attached above (the hub's
+    // relay) stays the fallback for a host with no link. Only the transport is replaced: the
+    // spawn authority and the supervisor probe set above stay.
+    node.attach_transport(Arc::new(links.transport(node.peer_transport())));
+    let peer_listener = match bind_peer_endpoint(&layout.peer_socket()).await {
+        Ok(l) => l,
+        Err(e) => return failed("listen_peer", 1, diag::ours("listen", &e), e),
+    };
+    let peers = PeerEndpoint {
+        server: peer_server.clone(),
+        links: links.clone(),
+        local: node.host_id().to_string(),
+    };
 
     // 10. Readiness.
     let ready = Readiness {
@@ -390,7 +432,7 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
 
     // 11. Serve until stopped.
     let (code, reason) = tokio::select! {
-        r = serve_all(&server, listener, alias) => match r {
+        r = serve_all(&server, listener, alias, peers.serve(peer_listener)) => match r {
             Ok(()) => (ExitCode::SUCCESS, "serve_ended"),
             Err(e) => {
                 eprintln!("wasl: serve failed: {e}");
@@ -421,6 +463,14 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         })
     };
     token.cancel();
+    // The links first (no new dials, none kept), then the connections of the peer endpoint,
+    // then the clients'.
+    links.shutdown().await;
+    step(Code::st("links"));
+    peer_server
+        .shutdown_with(goodbye.clone(), GOODBYE_GRACE)
+        .await;
+    step(Code::st("peers"));
     server.shutdown_with(goodbye, GOODBYE_GRACE).await;
     step(Code::st("connections"));
     for p in built.parts.iter().rev() {
@@ -590,16 +640,128 @@ async fn adopt_sessions(manager: &SessionManager) {
     }
 }
 
-/// Serves `main` and, when there is one, the legacy `alias` on the one server.
+/// Serves `main` and, when there is one, the legacy `alias` on the one server, and the peer
+/// endpoint (`peers`) beside them.
 async fn serve_all<L: Listener, A: Listener>(
     server: &ControlServer,
     main: L,
     alias: Option<A>,
+    peers: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> std::io::Result<()> {
-    match alias {
-        None => server.serve(main).await,
-        Some(a) => tokio::try_join!(server.serve(main), server.serve(a)).map(|_| ()),
+    let clients = async {
+        match alias {
+            None => server.serve(main).await,
+            Some(a) => tokio::try_join!(server.serve(main), server.serve(a)).map(|_| ()),
+        }
+    };
+    tokio::try_join!(clients, peers).map(|_| ())
+}
+
+/// Binds the peer endpoint (`<run>/peer.sock`, owner-only) under its own lock.
+async fn bind_peer_endpoint(path: &Path) -> Result<impl Listener, BindError> {
+    let l = bind_local_exclusive(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| BindError::Io {
+                path: path.display().to_string(),
+                source,
+            },
+        )?;
     }
+    Ok(l)
+}
+
+/// The peer endpoint: each connection starts with a preamble line saying which host dials and
+/// which it means ([`wasl_proto::PeerOpenLine`]); the rest is a control connection served the
+/// node-to-node methods, admitted only for the host the preamble named.
+struct PeerEndpoint {
+    server: ControlServer,
+    links: Links,
+    local: String,
+}
+
+impl PeerEndpoint {
+    /// Accepts until the listener is dropped (with the daemon's other listeners).
+    async fn serve(self, mut listener: impl Listener) -> std::io::Result<()> {
+        let this = Arc::new(self);
+        let mut failures = 0u32;
+        loop {
+            match listener.accept().await {
+                Ok(Some(io)) => {
+                    failures = 0;
+                    tokio::spawn(this.clone().open(io));
+                }
+                Ok(None) => return Ok(()),
+                // A transient accept failure (descriptor exhaustion, an aborted connect) must
+                // not end the daemon: the same backoff as the server's own accept loop.
+                Err(_) => {
+                    failures = failures.saturating_add(1);
+                    tokio::time::sleep(Duration::from_millis(10u64 << failures.min(7))).await;
+                }
+            }
+        }
+    }
+
+    /// Reads the preamble of `io` and serves it, or closes it saying why.
+    async fn open(self: Arc<Self>, mut io: wasit_control::BoxDuplex) {
+        use tokio::io::AsyncWriteExt;
+        let open = match read_preamble(&mut io).await {
+            Ok(o) => o,
+            Err(reason) => {
+                emit(WaslEvent::LinkPeerRefused {
+                    reason: Code::st(reason),
+                });
+                return;
+            }
+        };
+        if let Some(to) = open.to.as_deref().filter(|to| *to != self.local) {
+            emit(WaslEvent::LinkPeerRefused {
+                reason: Code::st("wrong_host"),
+            });
+            let reason = RpcError::new(
+                codes::WRONG_HOST,
+                format!("this is host {}, not {to}", self.local),
+            );
+            let frame = wasit_control::Frame::Goodbye { reason };
+            if let Ok(line) =
+                wasit_control::wire::encode(&frame, wasit_control::wire::DEFAULT_MAX_FRAME)
+            {
+                // Best effort: the dialer may be gone already.
+                let _ = io.write_all(&line).await;
+                let _ = io.flush().await;
+            }
+            return;
+        }
+        self.server
+            .serve_connection_with(io, self.links.peer_admission(&open.from));
+    }
+}
+
+/// The preamble line of a peer connection, read byte by byte so nothing after its newline is
+/// consumed (the control connection starts there). `Err` is why it is refused.
+async fn read_preamble(
+    io: &mut wasit_control::BoxDuplex,
+) -> Result<wasl_proto::PeerOpen, &'static str> {
+    use tokio::io::AsyncReadExt;
+    let mut line = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        match io.read(&mut b).await {
+            Ok(0) | Err(_) => return Err("io"),
+            Ok(_) if b[0] == b'\n' => break,
+            Ok(_) => {
+                line.push(b[0]);
+                if line.len() >= wasl_proto::links::PEER_OPEN_MAX {
+                    return Err("too_long");
+                }
+            }
+        }
+    }
+    serde_json::from_slice::<wasl_proto::PeerOpenLine>(&line)
+        .map(|l| l.peer_open)
+        .map_err(|_| "malformed")
 }
 
 /// Admission: each part in order, then the core, which requires the daemon protocol feature.

@@ -11,6 +11,13 @@ use crate::layout::{self, Layout};
 use crate::node_file::{resolve_host_id, HostIdentity};
 use crate::part::{PartArgs, PartSpec};
 
+/// What a peer bridge was asked: who dials (`from`) and which host it means (`to`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerBridge {
+    pub from: String,
+    pub to: Option<String>,
+}
+
 /// The core's flags, the parts' values, and the arguments as given.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Options {
@@ -30,14 +37,23 @@ pub(crate) struct Options {
     pub spawn_reattach: Option<Duration>,
     /// `bridge` only: never start a daemon.
     pub no_start: bool,
+    /// `bridge --peer --from <A> [--to <B>]`: a direct link from host A's node, opened on the
+    /// daemon's peer endpoint instead of its own (see [`PeerBridge`]).
+    pub peer: Option<PeerBridge>,
+    /// `serve --link-backoff-initial <ms>`: the first retry delay of a dialed link (default 5 s).
+    pub link_backoff_initial: Option<Duration>,
+    /// `serve --link-backoff-max <ms>`: the longest retry delay of a dialed link; the link stops
+    /// retrying once its next delay would exceed it (default 15 min).
+    pub link_backoff_max: Option<Duration>,
     /// Each part's values, in the order of the build's parts.
     pub parts: Vec<PartArgs>,
-    /// The arguments as given minus `--no-start`: what `bridge` hands the `serve` it starts.
+    /// The arguments as given minus the bridge's own (`--no-start`, `--peer`, `--from`,
+    /// `--to`): what `bridge` hands the `serve` it starts.
     pub raw: Vec<String>,
 }
 
 impl Options {
-    /// Parses `args`; `--no-start` is accepted only when `bridge` is true.
+    /// Parses `args`; the bridge's own flags are accepted only when `bridge` is true.
     pub(crate) fn parse(
         args: &[String],
         parts: &[PartSpec],
@@ -45,14 +61,41 @@ impl Options {
     ) -> Result<Options, String> {
         let mut o = Options {
             parts: vec![PartArgs::default(); parts.len()],
-            raw: args
-                .iter()
-                .filter(|a| *a != "--no-start")
-                .cloned()
-                .collect(),
             ..Options::default()
         };
-        let mut it = args.iter();
+        // The bridge's own flags first: they are not handed to the `serve` a bridge starts
+        // (`raw` is everything else).
+        let (mut peer, mut from, mut to) = (false, None, None);
+        let mut i = 0;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
+                "--no-start" if bridge => o.no_start = true,
+                "--peer" if bridge => peer = true,
+                "--from" | "--to" if bridge => {
+                    let v = args
+                        .get(i + 1)
+                        .cloned()
+                        .ok_or(format!("{flag} needs a value"))?;
+                    if flag == "--from" {
+                        from = Some(v);
+                    } else {
+                        to = Some(v);
+                    }
+                    i += 1;
+                }
+                _ => o.raw.push(args[i].clone()),
+            }
+            i += 1;
+        }
+        o.peer = match (peer, from) {
+            (true, Some(from)) => Some(PeerBridge { from, to }),
+            (true, None) => return Err("--peer needs --from <host>".into()),
+            (false, None) if to.is_none() => None,
+            (false, _) => return Err("--from and --to are for --peer".into()),
+        };
+        let raw = o.raw.clone();
+        let mut it = raw.iter();
         while let Some(flag) = it.next() {
             let mut val = || it.next().cloned().ok_or(format!("{flag} needs a value"));
             let ms = |v: String| {
@@ -66,7 +109,6 @@ impl Options {
                 "--socket" => o.socket = Some(PathBuf::from(val()?)),
                 "--host-id" => o.host_id = Some(val()?),
                 "--adopt-host-id" => o.adopt_host_id = Some(val()?),
-                "--no-start" if bridge => o.no_start = true,
                 "--driver-bin" => {
                     let v = val()?;
                     let (d, p) = v
@@ -86,6 +128,8 @@ impl Options {
                 "--command-timeout-ms" => o.command_timeout = Some(ms(val()?)?),
                 "--spawn-wait-ms" => o.spawn_wait = Some(ms(val()?)?),
                 "--spawn-reattach-ms" => o.spawn_reattach = Some(ms(val()?)?),
+                "--link-backoff-initial" => o.link_backoff_initial = Some(ms(val()?)?),
+                "--link-backoff-max" => o.link_backoff_max = Some(ms(val()?)?),
                 other => {
                     let found = parts.iter().enumerate().find_map(|(i, p)| {
                         p.flags.iter().find(|f| f.name == other).map(|f| (i, f))
@@ -218,5 +262,49 @@ mod tests {
         let e = Options::parse(&s(&["--data", "/x"]), &parts, false).unwrap_err();
         assert!(e.contains("--data"), "{e}");
         assert!(Options::parse(&s(&["--no-start"]), &parts, false).is_err());
+    }
+
+    #[test]
+    fn peer_flags_belong_to_the_bridge_and_are_not_handed_to_serve() {
+        let o = Options::parse(
+            &s(&[
+                "--peer",
+                "--from",
+                "a",
+                "--to",
+                "b",
+                "--link-backoff-initial",
+                "20",
+            ]),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            o.peer,
+            Some(PeerBridge {
+                from: "a".into(),
+                to: Some("b".into())
+            })
+        );
+        assert_eq!(o.raw, s(&["--link-backoff-initial", "20"]));
+        assert_eq!(o.link_backoff_initial, Some(Duration::from_millis(20)));
+        assert!(Options::parse(&s(&["--peer"]), &[], true).is_err());
+        assert!(Options::parse(&s(&["--to", "b"]), &[], true).is_err());
+        assert!(Options::parse(&s(&["--peer", "--from", "a"]), &[], false).is_err());
+    }
+
+    #[test]
+    fn link_backoff_flags_take_milliseconds() {
+        let o = Options::parse(
+            &s(&["--link-backoff-initial", "20", "--link-backoff-max", "300"]),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(o.link_backoff_initial, Some(Duration::from_millis(20)));
+        assert_eq!(o.link_backoff_max, Some(Duration::from_millis(300)));
+        assert!(Options::parse(&s(&["--link-backoff-max"]), &[], false).is_err());
+        assert!(Options::parse(&s(&["--link-backoff-max", "x"]), &[], false).is_err());
     }
 }

@@ -24,6 +24,7 @@ wasit-fake-cli = { git = "https://github.com/mewais/Wasit", branch = "direct-lin
 wasit-process = { git = "https://github.com/mewais/Wasit", branch = "direct-links" }
 # Libraries emit typed events and need no `tracing` bridge; the `wasl` binary turns it on.
 wasit-diag = { git = "https://github.com/mewais/Wasit", branch = "direct-links", default-features = false }
+wasit-testkit = { git = "https://github.com/mewais/Wasit", branch = "direct-links" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

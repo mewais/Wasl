@@ -167,7 +167,8 @@ async fn bridge_no_start_without_daemon_says_goodbye_bridge_unavailable() {
 }
 
 /// `stop` records `acked`, `closed`, `lock_free` in that order; the daemon records its own
-/// shutdown steps, `connections` first and `exiting` last.
+/// shutdown steps in order: `links`, `peers`, `connections`, then `exiting` last (plain wasl
+/// has no parts to stop).
 #[tokio::test]
 async fn stop_records_its_steps_in_order() {
     let d = Dirs::new();
@@ -209,6 +210,9 @@ async fn stop_records_its_steps_in_order() {
         .iter()
         .map(|r| r["step"].as_str().unwrap())
         .collect();
-    assert_eq!(daemon.first(), Some(&"connections"), "{recs:?}");
-    assert_eq!(daemon.last(), Some(&"exiting"), "{recs:?}");
+    assert_eq!(
+        daemon,
+        ["links", "peers", "connections", "exiting"],
+        "{recs:?}"
+    );
 }

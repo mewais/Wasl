@@ -437,6 +437,55 @@ impl State {
         v
     }
 
+    /// What this node (host `local`) needs from each other host: whether an edge joins one of
+    /// its agents to one of that host's (either way), and how many node-to-node messages it
+    /// owes that host (the pump's work: undelivered approved tasks, withdrawals to forward,
+    /// unreported states of inbound tasks).
+    pub fn peer_needs(&self, local: &str) -> BTreeMap<String, crate::node::PeerNeed> {
+        let mut needs: BTreeMap<String, crate::node::PeerNeed> = BTreeMap::new();
+        for t in self.topo.keys().filter_map(|ws| self.effective(ws)) {
+            for e in &t.edges {
+                let other = match (e.from.host == local, e.to.host == local) {
+                    (true, false) => &e.to.host,
+                    (false, true) => &e.from.host,
+                    _ => continue,
+                };
+                needs.entry(other.clone()).or_default().edge = true;
+            }
+        }
+        let mut owe = |host: &str| {
+            if host != local {
+                let n = needs.entry(host.to_string()).or_default();
+                n.owed = n.owed.saturating_add(1);
+            }
+        };
+        for r in self.out.values() {
+            if r.p.state == TaskState::Queued && !r.p.delivered {
+                owe(&r.p.task.to.host);
+            }
+            if r.p.cancel.is_some() {
+                owe(&r.p.task.to.host);
+            }
+        }
+        for r in self.inbound.values().filter(|r| !r.p.reported) {
+            owe(&r.p.task.from.host);
+        }
+        needs
+    }
+
+    /// Whether an edge (either direction) joins `agent` and an agent of `host`.
+    pub fn on_edge_with_host(&self, agent: &AgentId, host: &str) -> bool {
+        self.topo
+            .keys()
+            .filter_map(|ws| self.effective(ws))
+            .any(|t| {
+                t.edges.iter().any(|e| {
+                    (e.from == *agent && e.to.host == host)
+                        || (e.to == *agent && e.from.host == host)
+                })
+            })
+    }
+
     /// The inbound task `session` is working on right now, if any.
     pub fn running_inbound(&self, session: &str) -> Option<&InRec> {
         let id = self.queues.get(session)?.running.as_ref()?;

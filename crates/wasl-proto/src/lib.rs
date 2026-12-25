@@ -58,9 +58,16 @@ pub mod daemon;
 pub mod diag;
 pub mod end;
 pub mod launch;
+pub mod links;
 pub mod spawn;
 pub use end::{bounded, End, EndCode, END_DETAIL_MAX};
 pub use launch::{LaunchSettings, MemberDefaults, NodeMember, SpawnPolicy};
+pub use links::{
+    LinkCandidate, LinkDirection, LinkFailedCode, LinkFile, LinkHostRequest, LinkRoute,
+    LinkStateView, LinkStatusRequest, LinkTarget, LinkTestOutcome, LinkTestRequest, LinkView,
+    LinksEvent, LinksStatus, NeedsConnectionCode, PeerOpen, PeerOpenLine, SetCandidatesRequest,
+    SetConnectionRequest,
+};
 pub use spawn::{
     is_spawn_refusal, spawn_choice, spawn_choices, spawn_gate, spawn_request_id, DismissAsk,
     DismissReply, DismissRequest, SpawnApproval, SpawnAsk, SpawnCancel, SpawnDecision, SpawnDriver,

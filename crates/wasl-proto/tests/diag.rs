@@ -521,6 +521,54 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["delay", "error"],
         ),
         (
+            WaslEvent::LinkAttempt {
+                host: id("b"),
+                route: Code::st("candidate"),
+            },
+            "wasl.link.attempt",
+            "info",
+            vec!["host", "route"],
+        ),
+        (
+            WaslEvent::LinkAttemptFailed {
+                host: id("b"),
+                route: Code::st("custom"),
+                code: Code::st("unreachable"),
+                error: err(),
+                ms: Ms(12),
+            },
+            "wasl.link.attempt_failed",
+            "info",
+            vec!["host", "route", "code", "error", "ms"],
+        ),
+        (
+            WaslEvent::LinkState {
+                host: id("b"),
+                state: Code::st("needs_connection"),
+                code: Some(Code::st("wrong_host")),
+            },
+            "wasl.link.state",
+            "info",
+            vec!["host", "state", "code"],
+        ),
+        (
+            WaslEvent::LinkFileFailed {
+                host: id("b"),
+                error: err(),
+            },
+            "wasl.link.file_failed",
+            "warn",
+            vec!["host", "error"],
+        ),
+        (
+            WaslEvent::LinkPeerRefused {
+                reason: Code::st("malformed"),
+            },
+            "wasl.link.peer_refused",
+            "warn",
+            vec!["reason"],
+        ),
+        (
             WaslEvent::McpDecisionReportFailed {
                 task: id("tabc"),
                 error: err(),

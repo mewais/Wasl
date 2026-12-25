@@ -36,7 +36,9 @@
 //! (repeatable), `--handshake-timeout-ms N`, `--command-timeout-ms N`, `--stop-grace-ms N`,
 //! `--spawn-wait-ms N` (how long a spawn request waits for an unreachable supervisor),
 //! `--spawn-reattach-ms N` (how long an asking spawn request waits for its caller to come back),
-//! and each part's flags. An unknown flag is an error.
+//! `--link-backoff-initial N` (first retry delay of a dialed direct link, ms; default 5000) and
+//! `--link-backoff-max N` (longest retry delay, ms; the link stops retrying once its next delay
+//! would exceed it; default 900000 = 15 min), and each part's flags. An unknown flag is an error.
 
 pub mod client;
 pub mod layout;
@@ -282,6 +284,13 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
         pid: std::process::id(),
         data: HomePath::new(&layout.data),
     });
+    // A peer link that landed on another host than the one dialed: said before anything is
+    // started here, so the dialer parks the route instead of linking to the wrong node.
+    if let Some(to) = o.peer.as_ref().and_then(|p| p.to.as_deref()) {
+        if to != host_id {
+            return wrong_host(to, &host_id).await;
+        }
+    }
     let hello = serve::client_hello(&built.build, &host_id);
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -365,12 +374,32 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
             .map(|_| ())
             .map_err(std::io::Error::other)
     };
+    // A peer bridge opens the daemon's peer endpoint and says first who dials and whom it
+    // means; the daemon serves it only the node-to-node methods.
+    let (endpoint, options) = match &o.peer {
+        None => (socket, wasit_control::BridgeOptions::default()),
+        Some(p) => (
+            layout.peer_socket(),
+            wasit_control::BridgeOptions {
+                preamble: Some(
+                    wasl_proto::PeerOpenLine {
+                        peer_open: wasl_proto::PeerOpen {
+                            from: p.from.clone(),
+                            to: p.to.clone(),
+                        },
+                    }
+                    .encode(),
+                ),
+                ..wasit_control::BridgeOptions::default()
+            },
+        ),
+    };
     match wasit_control::bridge(
         tokio::io::stdin(),
         tokio::io::stdout(),
-        &local_endpoint(&socket),
+        &local_endpoint(&endpoint),
         start,
-        wasit_control::BridgeOptions::default(),
+        options,
     )
     .await
     {
@@ -409,9 +438,7 @@ async fn bridge_unavailable(
     why: &str,
     error: ErrorInfo,
 ) -> ExitCode {
-    use tokio::io::AsyncWriteExt;
-    use wasit_control::wire::{encode, DEFAULT_MAX_FRAME};
-    use wasit_control::{codes, Frame, RpcError, STEP_STARTING_DAEMON};
+    use wasit_control::{codes, RpcError};
     let message = match socket {
         Some(s) => format!(
             "bridge cannot reach the daemon at {:?}: {why}",
@@ -419,15 +446,47 @@ async fn bridge_unavailable(
         ),
         None => format!("bridge cannot reach the daemon: {why}"),
     };
+    goodbye(
+        started,
+        RpcError::new(codes::BRIDGE_UNAVAILABLE, message),
+        "no_daemon",
+        Some(error),
+    )
+    .await
+}
+
+/// Ends a peer bridge that runs on another host than the one its dialer meant (`to`): a
+/// `goodbye` with code `wrong_host`.
+async fn wrong_host(to: &str, here: &str) -> ExitCode {
+    use wasit_control::{codes, RpcError};
+    goodbye(
+        false,
+        RpcError::new(codes::WRONG_HOST, format!("this is host {here}, not {to}")),
+        "wrong_host",
+        None,
+    )
+    .await
+}
+
+/// Tells the dialer on stdout why this bridge ends (a `progress` frame first when a daemon
+/// start was attempted, then `goodbye` with `reason`), records the end and exits with 1.
+async fn goodbye(
+    started: bool,
+    reason: wasit_control::RpcError,
+    end: &'static str,
+    error: Option<ErrorInfo>,
+) -> ExitCode {
+    use tokio::io::AsyncWriteExt;
+    use wasit_control::wire::{encode, DEFAULT_MAX_FRAME};
+    use wasit_control::{Frame, STEP_STARTING_DAEMON};
+    let message = reason.message.clone();
     let mut frames = Vec::new();
     if started {
         frames.push(Frame::Progress {
             step: STEP_STARTING_DAEMON.into(),
         });
     }
-    frames.push(Frame::Goodbye {
-        reason: RpcError::new(codes::BRIDGE_UNAVAILABLE, message.clone()),
-    });
+    frames.push(Frame::Goodbye { reason });
     let mut stdout = tokio::io::stdout();
     // Best effort: if stdout is gone there is nobody to tell.
     for f in &frames {
@@ -437,8 +496,8 @@ async fn bridge_unavailable(
     }
     let _ = stdout.flush().await;
     emit(WaslEvent::BridgeEnd {
-        reason: Code::st("no_daemon"),
-        error: Some(error),
+        reason: Code::st(end),
+        error,
     });
     eprintln!("wasl bridge: {message}");
     ExitCode::from(1)

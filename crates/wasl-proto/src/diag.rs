@@ -294,6 +294,26 @@ wasit_diag::diag_events! {
         #[diag(ev = "wasl.spawn.authority_retry", lvl = debug)]
         SpawnAuthorityRetry { delay: Ms, error: ErrorInfo },
 
+        // ── direct links ───────────────────────────────────────────────────
+        /// One dial of one route to `host` starts (`route`: `custom`, `last_good`,
+        /// `candidate`; `test` for a one-off `wasl.link.test`).
+        #[diag(ev = "wasl.link.attempt")]
+        LinkAttempt { host: Ident, route: Code },
+        /// That dial failed: `code` as the link classifies it, `error` what the transport or
+        /// the far side said (code, length and fingerprint only).
+        #[diag(ev = "wasl.link.attempt_failed")]
+        LinkAttemptFailed { host: Ident, route: Code, code: Code, error: ErrorInfo, ms: Ms },
+        /// The link to `host` shows a new state (`state`, and `code` when it has one).
+        #[diag(ev = "wasl.link.state")]
+        LinkState { host: Ident, state: Code, code: Option<Code> },
+        /// A link file could not be read or written.
+        #[diag(ev = "wasl.link.file_failed", lvl = warn)]
+        LinkFileFailed { host: Ident, error: ErrorInfo },
+        /// A connection on the peer endpoint was closed before its handshake: `reason`
+        /// (`malformed`, `too_long`, `wrong_host`, `io`).
+        #[diag(ev = "wasl.link.peer_refused", lvl = warn)]
+        LinkPeerRefused { reason: Code },
+
         // ── the MCP front-end ──────────────────────────────────────────────
         /// The MCP front-end could not report a handoff decision to the node. (Only recorded
         /// when the process that embeds the front-end has a sink: `wasl mcp` has none.)
