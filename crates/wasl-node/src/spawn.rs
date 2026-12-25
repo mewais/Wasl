@@ -21,10 +21,10 @@ use wasit_runtime::wire::SessionId;
 use wasit_runtime::Discovery;
 use wasl_proto::diag::{emit, JournalSite, WaslEvent};
 use wasl_proto::{
-    codes, methods, spawn_gate, spawn_request_id, Ack, AgentId, DelegateRequest, DismissAsk,
-    DismissReply, DismissRequest, End, EndCode, SpawnApproval, SpawnAsk, SpawnCancel,
-    SpawnDecision, SpawnLaunch, SpawnLaunched, SpawnPlan, SpawnReply, SpawnRequest, Spawnable,
-    SpawnableAsk, TaskMode,
+    codes, methods, spawn_gate, spawn_request_id, Ack, AgentId, ApprovalVia, DelegateRequest,
+    DismissAsk, DismissReply, DismissRequest, End, EndCode, NodeDismissRequest, NodeSpawnReply,
+    NodeSpawnRequest, SpawnApproval, SpawnAsk, SpawnCancel, SpawnDecision, SpawnLaunch,
+    SpawnLaunched, SpawnPlan, SpawnReply, SpawnRequest, Spawnable, SpawnableAsk, TaskMode,
 };
 
 use crate::diag::rpc_error;
@@ -33,6 +33,7 @@ use crate::journal::{durable, Rec};
 use crate::launch::{TopologySpawnAuthority, WorkerMcp};
 use crate::node::{err, now_ms, Node};
 use crate::state::{GateInfo, SpawnPersist, SpawnPhase, SpawnRec};
+use crate::transport::RouteChanges;
 
 #[derive(Debug, Clone, Copy)]
 struct SpawnDeadline {
@@ -75,8 +76,11 @@ impl Drop for Waiting {
             match st.spawns.get(&self.id) {
                 Some(r) => {
                     r.waiters.send_modify(|n| *n = n.saturating_sub(1));
-                    (*r.waiters.borrow() == 0 && matches!(r.p.phase, SpawnPhase::Asking { .. }))
-                        .then(|| r.waiters.subscribe())
+                    // A held request does not depend on a waiting caller: it is answered
+                    // through `wasl.spawn.decide`, with nobody waiting meanwhile.
+                    let gated =
+                        matches!(r.p.phase, SpawnPhase::Asking { .. }) && !r.p.phase.is_held();
+                    (*r.waiters.borrow() == 0 && gated).then(|| r.waiters.subscribe())
                 }
                 None => None,
             }
@@ -116,6 +120,11 @@ pub trait SpawnAuthority: Send + Sync + 'static {
     async fn dismiss(&self, ask: DismissAsk) -> Result<DismissReply, RpcError>;
     /// What the caller may spawn.
     async fn spawnable(&self, ask: SpawnableAsk) -> Result<Spawnable, RpcError>;
+    /// Fires when a retryable failure may have cleared (a route came up or went down); the
+    /// node then calls again. `None`: retryable failures are final.
+    fn changes(&self) -> Option<RouteChanges> {
+        None
+    }
 }
 
 /// The authority of a daemon that is not the hub: the `wasl.supervisor.*` methods sent to the
@@ -124,11 +133,27 @@ pub trait SpawnAuthority: Send + Sync + 'static {
 pub struct UplinkSpawnAuthority {
     uplink: Uplink,
     timeout: Duration,
+    changes: Arc<watch::Sender<u64>>,
 }
 
 impl UplinkSpawnAuthority {
+    /// Must be called within a Tokio runtime (forwards the uplink's change signal, like
+    /// [`crate::UplinkTransport::new`]).
     pub fn new(uplink: Uplink, timeout: Duration) -> Self {
-        UplinkSpawnAuthority { uplink, timeout }
+        let changes = Arc::new(watch::channel(0).0);
+        let mut source = uplink.changes();
+        let weak = Arc::downgrade(&changes);
+        tokio::spawn(async move {
+            while source.changed().await {
+                let Some(tx) = weak.upgrade() else { return };
+                tx.send_modify(|n| *n += 1);
+            }
+        });
+        UplinkSpawnAuthority {
+            uplink,
+            timeout,
+            changes,
+        }
     }
 
     async fn call<P: Serialize, T: DeserializeOwned>(
@@ -171,6 +196,9 @@ impl SpawnAuthority for UplinkSpawnAuthority {
     async fn spawnable(&self, ask: SpawnableAsk) -> Result<Spawnable, RpcError> {
         self.call(methods::SUPERVISOR_SPAWNABLE, ask).await
     }
+    fn changes(&self) -> Option<RouteChanges> {
+        Some(RouteChanges::new(self.changes.subscribe()))
+    }
 }
 
 fn unavailable(why: impl std::fmt::Display) -> RpcError {
@@ -181,9 +209,6 @@ fn unavailable(why: impl std::fmt::Display) -> RpcError {
 }
 
 const NO_SUPERVISOR: &str = "no supervisor (such as Marsad) is attached to this host";
-
-/// Longest a launch is retried while the supervisor cannot be reached.
-const LAUNCH_PATIENCE: Duration = Duration::from_secs(600);
 
 impl Node {
     /// Let `authority` decide about and perform spawns for this node's sessions (and, on the
@@ -218,7 +243,9 @@ impl Node {
 
     /// Who decides about `parent`'s spawns: this node's own authority when `parent`'s
     /// workstream has launch settings (and local launch is enabled), else the configured one
-    /// (the supervisor).
+    /// (the supervisor). The choice follows the workstream, not whether a hub is connected
+    /// right now: a hub's workstream waits for its hub to come back (`until_reachable`), and a
+    /// workstream with launch settings never needs one. Chosen per request.
     pub(crate) fn authority_for(&self, parent: &AgentId) -> Option<Arc<dyn SpawnAuthority>> {
         let has_launch = {
             let st = self.lock();
@@ -226,16 +253,34 @@ impl Node {
                 .and_then(|ws| st.topo.get(&ws))
                 .is_some_and(|t| t.launch.is_some())
         };
-        let builtin = has_launch
-            .then(|| {
-                self.inner
-                    .builtin
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-            })
-            .flatten();
-        builtin.or_else(|| self.spawn_authority())
+        let builtin = has_launch.then(|| self.builtin()).flatten();
+        builtin
+            .map(|b| b as Arc<dyn SpawnAuthority>)
+            .or_else(|| self.spawn_authority())
+    }
+
+    fn builtin(&self) -> Option<Arc<TopologySpawnAuthority>> {
+        self.inner
+            .builtin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The node's own authority, which serves other hosts' `wasl.node.*` spawn calls.
+    fn launcher(&self) -> Result<Arc<TopologySpawnAuthority>, RpcError> {
+        self.builtin()
+            .ok_or_else(|| unavailable("this host does not launch workers"))
+    }
+
+    /// `wasl.node.spawn` from another host (admitted by the peer gate).
+    pub async fn node_spawn(&self, req: NodeSpawnRequest) -> Result<NodeSpawnReply, RpcError> {
+        self.launcher()?.node_spawn(req).await
+    }
+
+    /// `wasl.node.dismiss` from another host (admitted by the peer gate).
+    pub async fn node_dismiss(&self, req: NodeDismissRequest) -> Result<DismissReply, RpcError> {
+        self.launcher()?.node_dismiss(req).await
     }
 
     fn authority(&self, parent: &AgentId) -> Result<Arc<dyn SpawnAuthority>, RpcError> {
@@ -264,6 +309,9 @@ impl Node {
         self.local_session(&req.from)?;
         let me = self.me(&req.from);
         if let Some(rx) = self.spawn_watch(&req.request_id, &me)? {
+            if let Some(e) = self.needs_approval(&req.request_id) {
+                return Err(e);
+            }
             return self.spawn_outcome(&req.request_id, rx).await;
         }
         let (for_task, deadline_plan) = match self.spawn_deadline(&req) {
@@ -280,8 +328,11 @@ impl Node {
             parent: me.clone(),
             spec: req.spec.clone(),
         };
+        // The plan answers the agent's call while it waits, so it keeps the documented
+        // `spawn_connect_wait` bound.
+        let until = Some(tokio::time::Instant::now() + self.inner.cfg.spawn_connect_wait);
         let plan = match self
-            .patiently(self.inner.cfg.spawn_connect_wait, || auth.plan(ask.clone()))
+            .until_reachable(auth.changes(), until, None, || auth.plan(ask.clone()))
             .await
         {
             Ok(plan) => plan,
@@ -310,6 +361,12 @@ impl Node {
                     request_id: spawn_request_id(&req.request_id),
                     raised: false,
                     cursor: 0,
+                },
+                // A gate needs a supervisor to answer it and a session to raise it on.
+                via: if self.supervised() && !self.is_external(&req.from) {
+                    ApprovalVia::Gate
+                } else {
+                    ApprovalVia::Elicitation
                 },
             },
         };
@@ -342,6 +399,7 @@ impl Node {
                         p,
                         watch: tx,
                         waiters: watch::channel(0).0,
+                        cancel: watch::channel(false).0,
                     },
                 );
                 (rx, Some(self.persist_spawn(&mut st, &req.request_id)))
@@ -353,6 +411,9 @@ impl Node {
                 self.start_spawn_deadline(&req.request_id, now_ms()).await;
             }
             self.advance_spawn(req.request_id.clone());
+        }
+        if let Some(e) = self.needs_approval(&req.request_id) {
+            return Err(e);
         }
         self.spawn_outcome(&req.request_id, rx).await
     }
@@ -432,6 +493,7 @@ impl Node {
                         watch: watch::channel(phase).0,
                         p,
                         waiters: watch::channel(0).0,
+                        cancel: watch::channel(false).0,
                     },
                 );
                 self.persist_spawn(&mut st, &req.request_id)
@@ -480,6 +542,10 @@ impl Node {
         let me = self.me(&req.from);
         // Validates the owner; an unknown id is fine (nothing to withdraw).
         if self.spawn_watch(&req.request_id, &me)?.is_some() {
+            // Decided already: a launch waiting for its launcher's route stops waiting.
+            if let Some(r) = self.lock().spawns.get(&req.request_id) {
+                r.cancel.send_replace(true);
+            }
             self.withdraw_spawn(
                 &req.request_id,
                 End::new(EndCode::Cancelled),
@@ -508,7 +574,7 @@ impl Node {
     async fn withdraw_spawn_now(&self, id: &str, end: End, message: String) {
         let reason = end.gate_reason(&message);
         let failed = SpawnPhase::failed(end, message);
-        let Some((SpawnPhase::Asking { gate }, from)) = self
+        let Some((SpawnPhase::Asking { gate, .. }, from)) = self
             .replace_spawn_phase(id, |p| matches!(p, SpawnPhase::Asking { .. }), failed)
             .await
         else {
@@ -628,11 +694,14 @@ impl Node {
             });
         }
         r.watch.send_replace(r.p.phase.clone());
-        Some(
-            self.inner
-                .journal
-                .submit(rev, r.p.updated_ms, Rec::Spawn(Box::new(r.p.clone()))),
-        )
+        let ack = Some(self.inner.journal.submit(
+            rev,
+            r.p.updated_ms,
+            Rec::Spawn(Box::new(r.p.clone())),
+        ));
+        // A launch waiting for another host is owed to it (see `State::peer_needs`).
+        self.refresh_needs(st);
+        ack
     }
 
     async fn set_spawn_phase(&self, id: &str, phase: SpawnPhase) {
@@ -686,7 +755,11 @@ impl Node {
             }
         };
         match phase {
-            SpawnPhase::Asking { gate } if gate.raised => self.watch_spawn_gate(id, gate).await,
+            SpawnPhase::Asking {
+                via: ApprovalVia::Elicitation,
+                ..
+            } => self.hold_spawn(id),
+            SpawnPhase::Asking { gate, .. } if gate.raised => self.watch_spawn_gate(id, gate).await,
             SpawnPhase::Asking { .. } => self.raise_spawn_gate(id).await,
             SpawnPhase::Launching { decision } => {
                 self.start_spawn_deadline(&id, now_ms()).await;
@@ -728,10 +801,11 @@ impl Node {
                     cursor,
                 };
                 let asking = |p: &SpawnPhase| matches!(p, SpawnPhase::Asking { .. });
-                if !self
-                    .transition_spawn(&id, asking, SpawnPhase::Asking { gate: info.clone() })
-                    .await
-                {
+                let raised = SpawnPhase::Asking {
+                    gate: info.clone(),
+                    via: ApprovalVia::Gate,
+                };
+                if !self.transition_spawn(&id, asking, raised).await {
                     // Withdrawn while the gate was being raised: take it back down, saying
                     // what the request's ending was.
                     let reason = self.spawn_gate_reason(&id);
@@ -759,16 +833,10 @@ impl Node {
     }
 
     async fn watch_spawn_gate(self, id: String, gate: GateInfo) {
-        let (sid, name) = {
+        let sid = {
             let st = self.lock();
             let Some(r) = st.spawns.get(&id) else { return };
-            (
-                SessionId::parse(&r.p.from.session),
-                r.p.plan
-                    .as_ref()
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default(),
-            )
+            SessionId::parse(&r.p.from.session)
         };
         let Some(sid) = sid else { return };
         let deadline = self
@@ -853,30 +921,41 @@ impl Node {
                 return;
             }
         };
+        self.answer_spawn(&id, decision).await;
+    }
+
+    /// Move an asking request on with `decision` (the human's answer): a denial ends it, an
+    /// approval launches it (in the background) unless it may no longer be approved. False when
+    /// it was not asking any more (someone answered first, or it was withdrawn).
+    pub(crate) async fn answer_spawn(&self, id: &str, decision: SpawnDecision) -> bool {
+        let asking = |p: &SpawnPhase| matches!(p, SpawnPhase::Asking { .. });
         if let SpawnDecision::Deny { reason } = &decision {
+            let name = self
+                .lock()
+                .spawns
+                .get(id)
+                .and_then(|r| r.p.plan.as_ref().map(|p| p.name.clone()))
+                .unwrap_or_default();
             let message = match reason {
                 Some(r) => format!("the human denied spawning {name}: {r}"),
                 None => format!("the human denied spawning {name}"),
             };
-            self.fail_asking(&id, End::new(EndCode::Denied), message)
+            let failed = SpawnPhase::failed(End::new(EndCode::Denied), message);
+            return self.transition_spawn(id, asking, failed).await;
+        }
+        if let Some((end, why)) = self.spawn_expired(id) {
+            return self
+                .transition_spawn(id, asking, SpawnPhase::failed(end, why))
                 .await;
-            return;
         }
-        if let Some((end, why)) = self.spawn_expired(&id) {
-            self.fail_asking(&id, end, why).await;
-            return;
-        }
-        let launching = SpawnPhase::Launching {
-            decision: decision.clone(),
-        };
+        let launching = SpawnPhase::Launching { decision };
         // Only an asking request launches: a withdrawal that got here first wins.
-        if self
-            .transition_spawn(&id, |p| matches!(p, SpawnPhase::Asking { .. }), launching)
-            .await
-        {
-            self.start_spawn_deadline(&id, now_ms()).await;
-            self.launch_spawn(id, decision).await;
+        if !self.transition_spawn(id, asking, launching).await {
+            return false;
         }
+        self.start_spawn_deadline(id, now_ms()).await;
+        self.advance_spawn(id.to_string());
+        true
     }
 
     async fn fail_asking(&self, id: &str, end: End, message: String) {
@@ -901,8 +980,21 @@ impl Node {
             self.fail_spawn(&id, end, NO_SUPERVISOR.into()).await;
             return;
         };
+        // Bounded by the spawn's own deadline (past it the request could not be used); without
+        // one it waits for the launcher's route as long as the request stands — until the
+        // link connects, or the caller cancels the spawn (which ends this task).
+        let (deadline, cancel) = {
+            let st = self.lock();
+            let Some(r) = st.spawns.get(&id) else { return };
+            (r.p.deadline_ms, r.cancel.subscribe())
+        };
+        let until = deadline.map(|d| {
+            tokio::time::Instant::now() + Duration::from_millis(d.saturating_sub(now_ms()))
+        });
         match self
-            .patiently(LAUNCH_PATIENCE, || auth.launch(launch.clone()))
+            .until_reachable(auth.changes(), until, Some(cancel.clone()), || {
+                auth.launch(launch.clone())
+            })
             .await
         {
             Ok(launched) => {
@@ -915,6 +1007,11 @@ impl Node {
                 )
                 .await;
                 self.finish_spawn(id, launched).await;
+            }
+            Err(e) if e.is_retryable() && *cancel.borrow() => {
+                let message = "the spawn request was withdrawn: the tool call was cancelled";
+                self.fail_spawn(&id, End::new(EndCode::Cancelled), message.into())
+                    .await;
             }
             Err(e) => {
                 // A supervisor that stayed unreachable ends it as `spawn_unavailable`.
@@ -986,24 +1083,56 @@ impl Node {
         self.set_spawn_phase(&id, SpawnPhase::Done { reply }).await;
     }
 
-    /// Retry `f` on retryable errors (backoff) for up to `patience`.
-    async fn patiently<T, F, Fut>(&self, patience: Duration, f: F) -> Result<T, RpcError>
+    /// Call `f` until it succeeds or fails finally; after a retryable failure call it again
+    /// when `changes` fires (a route came up or went down), giving up at `until` (`None`:
+    /// never), when `cancel` turns true, or when there is no such signal; it then returns the
+    /// last retryable error. Subscribed before the first call, so no change is missed.
+    async fn until_reachable<T, F, Fut>(
+        &self,
+        mut changes: Option<RouteChanges>,
+        until: Option<tokio::time::Instant>,
+        mut cancel: Option<watch::Receiver<bool>>,
+        f: F,
+    ) -> Result<T, RpcError>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, RpcError>>,
     {
-        let give_up = tokio::time::Instant::now() + patience;
-        let mut delay = self.inner.cfg.retry_initial;
         loop {
             match f().await {
-                Err(e) if e.is_retryable() && tokio::time::Instant::now() + delay < give_up => {
+                Err(e) if e.is_retryable() => {
+                    let Some(ch) = changes.as_mut() else {
+                        return Err(e);
+                    };
                     emit(WaslEvent::SpawnAuthorityRetry {
-                        delay: Ms::of(delay),
+                        delay: Ms::of(until.map_or(Duration::MAX, |u| {
+                            u.saturating_duration_since(tokio::time::Instant::now())
+                        })),
                         error: rpc_error(&e),
                     });
-                    // Backoff schedule (the only sleep).
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(self.inner.cfg.retry_max);
+                    let cancelled = async {
+                        match cancel.as_mut() {
+                            Some(c) => {
+                                // A dropped sender (the request is gone) also stops the wait.
+                                let _ = c.wait_for(|c| *c).await;
+                            }
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let expired = async {
+                        match until {
+                            Some(u) => tokio::time::sleep_until(u).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let changed = tokio::select! {
+                        changed = ch.changed() => changed,
+                        () = cancelled => false,
+                        () = expired => false,
+                    };
+                    if !changed {
+                        return Err(e);
+                    }
                 }
                 other => return other,
             }

@@ -13,8 +13,8 @@ use wasit_diag::{ErrorInfo, Ident};
 use wasl_proto::diag::{emit, WaslEvent};
 use wasl_proto::links::{methods, topics};
 use wasl_proto::{
-    LinkHostRequest, LinkStatusRequest, LinkTestRequest, LinkView, LinksEvent, LinksStatus,
-    SetCandidatesRequest, SetConnectionRequest,
+    ClaimSignIn, LinkHostRequest, LinkStatusRequest, LinkTestRequest, LinkView, LinksEvent,
+    LinksStatus, SetCandidatesRequest, SetConnectionRequest, SignInClaim,
 };
 
 use super::file::check_host;
@@ -113,6 +113,12 @@ impl LinksService {
                     None => self.shared.views(),
                 };
                 ok(LinksStatus { links })
+            }
+            methods::LINK_CLAIM_SIGN_IN => {
+                let r: ClaimSignIn = params(p)?;
+                self.host(&r.host)?;
+                let granted = self.shared.table().claim_sign_in(&r.host, r.episode);
+                ok(SignInClaim { granted })
             }
             other => Err(RpcError::method_not_found(other)),
         }

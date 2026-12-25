@@ -67,9 +67,15 @@ pub struct LaunchSettings {
     pub allowed_cwd_roots: Vec<String>,
     #[serde(default)]
     pub defaults: MemberDefaults,
-    /// Reserved for cross-workstream spawning; not used yet.
+    /// In a named launch spec ([`crate::LaunchSpecs`]): the host ids whose agents may ask this
+    /// host to start a worker from it (`wasl.node.spawn`); empty = none. Unused in a
+    /// workstream's own settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_from: Vec<String>,
+    /// Other hosts (ids) this workstream's agents may spawn on, through a launch spec there;
+    /// empty = this host only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 fn default_max_agents() -> u32 {
@@ -92,6 +98,7 @@ impl Default for LaunchSettings {
             allowed_cwd_roots: Vec::new(),
             defaults: MemberDefaults::default(),
             allow_from: Vec::new(),
+            hosts: Vec::new(),
         }
     }
 }

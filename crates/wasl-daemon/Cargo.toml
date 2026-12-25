@@ -28,4 +28,8 @@ serde_json = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 fastrand = { workspace = true }
+# `wasl.toml`: `toml` reads it (with spans for `<file>:<line>` errors); `toml_edit` appends a
+# `[peers.<host>]` block for `wasl pair` without disturbing the rest of the file.
+toml = "1"
+toml_edit = "0.25"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }

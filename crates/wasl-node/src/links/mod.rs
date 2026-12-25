@@ -19,7 +19,11 @@
 //! * a shared ssh connection (an ssh master someone started at the host's [`master_path`]) is
 //!   the route tried first while it listens, and one appearing dials at once a wanted link
 //!   that is down: the master directory is watched (no polling), so a person who signs in by
-//!   hand unblocks a link that waits for a connection.
+//!   hand unblocks a link that waits for a connection;
+//! * each entry of a link into `needs_connection` starts a new *episode*
+//!   ([`LinkView::episode`]); one interactive sign-in is granted per episode
+//!   (`wasl.link.claim_sign_in`), so several agents seeing the same parked link open one
+//!   sign-in window between them, not one each.
 
 mod dial;
 mod file;
@@ -46,7 +50,7 @@ use wasl_proto::{LinkDirection, LinkStateView, LinkView, LinksEvent};
 
 use crate::node::{Node, PeerNeed, PeerNeeds};
 
-pub use dial::master_path;
+pub use dial::{host_key_alias, master_path};
 pub use transport::DirectTransport;
 
 use dial::Dialer;
@@ -171,7 +175,14 @@ impl Entry {
         self.sup_state = LinkState::Stopped;
     }
 
-    fn compute(&self, host: &str, inbound: bool, owed: u32, master: String) -> LinkView {
+    fn compute(
+        &self,
+        host: &str,
+        inbound: bool,
+        owed: u32,
+        master: String,
+        episode: u64,
+    ) -> LinkView {
         let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
         let own = self
             .sup
@@ -190,14 +201,60 @@ impl Entry {
             state,
             owed,
             master_path: master,
+            episode,
         }
     }
+}
+
+/// The sign-in episodes of one host. Kept apart from [`Entry`], which is dropped while a host
+/// is not wanted: an episode number must never repeat for a host, or a claim made in an old
+/// episode could be granted again.
+#[derive(Debug, Default, Clone, Copy)]
+struct Episodes {
+    /// Entries into `needs_connection` so far.
+    current: u64,
+    /// The episode whose sign-in was granted last (0: none).
+    claimed: u64,
 }
 
 #[derive(Default)]
 struct Table {
     entries: BTreeMap<String, Entry>,
     next_gen: u64,
+    episodes: BTreeMap<String, Episodes>,
+}
+
+impl Table {
+    fn episode(&self, host: &str) -> u64 {
+        self.episodes.get(host).map_or(0, |e| e.current)
+    }
+
+    /// The episode of `host` once its link is (`parked`) or is not in `needs_connection`,
+    /// having been in it before (`was_parked`) or not: entering starts the next episode.
+    fn note_parked(&mut self, host: &str, was_parked: bool, parked: bool) -> u64 {
+        let eps = self.episodes.entry(host.to_string()).or_default();
+        if parked && !was_parked {
+            eps.current += 1;
+        }
+        eps.current
+    }
+
+    /// Grants the sign-in of `episode` of `host` once, and only while the link is in it.
+    fn claim_sign_in(&mut self, host: &str, episode: u64) -> bool {
+        let parked = self
+            .entries
+            .get(host)
+            .and_then(|e| e.view.as_ref())
+            .is_some_and(|v| matches!(v.state, LinkStateView::NeedsConnection { .. }));
+        let Some(ep) = self.episodes.get_mut(host) else {
+            return false;
+        };
+        if !parked || ep.current != episode || ep.claimed >= episode {
+            return false;
+        }
+        ep.claimed = episode;
+        true
+    }
 }
 
 struct Shared {
@@ -255,11 +312,12 @@ impl Shared {
     fn view(&self, host: &str) -> LinkView {
         let owed = self.need(host).owed;
         let master = self.master_path(host);
-        match self.table().entries.get(host) {
-            Some(e) => e
-                .view
-                .clone()
-                .unwrap_or_else(|| e.compute(host, self.inbound(host).is_some(), owed, master)),
+        let t = self.table();
+        let episode = t.episode(host);
+        match t.entries.get(host) {
+            Some(e) => e.view.clone().unwrap_or_else(|| {
+                e.compute(host, self.inbound(host).is_some(), owed, master, episode)
+            }),
             None => LinkView {
                 host: host.to_string(),
                 state: if self.inbound(host).is_some() {
@@ -271,6 +329,7 @@ impl Shared {
                 },
                 owed,
                 master_path: master,
+                episode,
             },
         }
     }
@@ -379,7 +438,12 @@ impl Shared {
                 }
                 continue;
             }
-            let view = e.compute(&host, inb, need.owed, self.master_path(&host));
+            let parked = |v: &LinkView| matches!(v.state, LinkStateView::NeedsConnection { .. });
+            let was_parked = e.view.as_ref().is_some_and(parked);
+            let master = self.master_path(&host);
+            let mut view = e.compute(&host, inb, need.owed, master, 0);
+            view.episode = t.note_parked(&host, was_parked, parked(&view));
+            let e = t.entries.get_mut(&host).expect("entry made above");
             if e.view.as_ref() != Some(&view) {
                 if e.view.as_ref().map(is_up) != Some(is_up(&view)) {
                     routes_changed = true;
@@ -631,5 +695,66 @@ impl Admission for PeerAdmission {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasl_proto::NeedsConnectionCode;
+
+    fn parked_view(host: &str, episode: u64) -> LinkView {
+        LinkView {
+            host: host.into(),
+            state: LinkStateView::NeedsConnection {
+                code: NeedsConnectionCode::Auth,
+            },
+            owed: 1,
+            master_path: String::new(),
+            episode,
+        }
+    }
+
+    #[test]
+    fn each_entry_into_needs_connection_is_a_new_episode() {
+        let mut t = Table::default();
+        assert_eq!(t.note_parked("b", false, false), 0);
+        assert_eq!(t.note_parked("b", false, true), 1);
+        // Still parked (e.g. the code changed): the same episode.
+        assert_eq!(t.note_parked("b", true, true), 1);
+        assert_eq!(t.note_parked("b", true, false), 1);
+        assert_eq!(t.note_parked("b", false, true), 2);
+        assert_eq!(t.note_parked("c", false, true), 1);
+    }
+
+    #[test]
+    fn one_sign_in_is_granted_per_episode_and_only_while_parked() {
+        let mut t = Table::default();
+        assert!(!t.claim_sign_in("b", 1), "unknown host");
+        let ep = t.note_parked("b", false, true);
+        let mut e = Entry::new();
+        e.view = Some(parked_view("b", ep));
+        t.entries.insert("b".into(), e);
+        assert!(!t.claim_sign_in("b", ep + 1), "not the current episode");
+        assert!(t.claim_sign_in("b", ep));
+        assert!(!t.claim_sign_in("b", ep), "granted once");
+        // The link connects, then parks again: a new episode, a new grant.
+        t.note_parked("b", true, false);
+        let view = t
+            .entries
+            .get_mut("b")
+            .and_then(|e| e.view.as_mut())
+            .unwrap();
+        view.state = LinkStateView::Connecting;
+        assert!(!t.claim_sign_in("b", ep), "not parked");
+        let ep2 = t.note_parked("b", false, true);
+        let view = t
+            .entries
+            .get_mut("b")
+            .and_then(|e| e.view.as_mut())
+            .unwrap();
+        *view = parked_view("b", ep2);
+        assert!(!t.claim_sign_in("b", ep), "an old episode");
+        assert!(t.claim_sign_in("b", ep2));
     }
 }

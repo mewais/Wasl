@@ -173,6 +173,16 @@ impl Options {
             .map_err(|e| format!("cannot prepare the runtime directory: {e}"))
     }
 
+    /// These options with `wasl.toml`'s `host_id` as `--host-id` when no `--host-id` was given
+    /// and this node has no stored id yet: the file names a node on its first start only, as
+    /// the flag does (a later difference is a reload warning, see `file_supervisor`).
+    pub(crate) fn with_config_host_id(mut self, layout: &Layout) -> Options {
+        if self.host_id.is_none() && crate::node_file::stored_host_id(layout).is_none() {
+            self.host_id = crate::config::seed_host_id(&layout.config_file());
+        }
+        self
+    }
+
     /// This node's host id for `layout` under these options (see [`resolve_host_id`]).
     pub(crate) fn host_identity(&self, layout: &Layout) -> Result<HostIdentity, String> {
         resolve_host_id(layout, self.adopt_host_id.clone(), self.host_id.clone())

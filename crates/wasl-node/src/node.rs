@@ -98,7 +98,7 @@ pub(crate) struct Inner {
     pub spawner: RwLock<Option<Arc<dyn crate::spawn::SpawnAuthority>>>,
     /// This node's own authority for workstreams with launch settings (see
     /// [`Node::enable_local_launch`]).
-    pub builtin: RwLock<Option<Arc<dyn crate::spawn::SpawnAuthority>>>,
+    pub builtin: RwLock<Option<Arc<crate::launch::TopologySpawnAuthority>>>,
     /// Held while a handoff decision is applied (see [`Node::decide`]).
     pub decisions: tokio::sync::Mutex<()>,
     /// Wakes the outbox pump.
@@ -129,7 +129,7 @@ pub(crate) fn err(code: &str, msg: impl Into<String>) -> RpcError {
     RpcError::new(code, msg)
 }
 
-fn journal_err(e: crate::journal::JournalError) -> RpcError {
+pub(crate) fn journal_err(e: crate::journal::JournalError) -> RpcError {
     err(codes::IO, e.to_string())
 }
 
@@ -181,6 +181,10 @@ impl Node {
                         m.remove(&agent);
                     }
                 }
+                Rec::LaunchSpecs(s) => st.launch_specs = *s,
+                Rec::External(x) => {
+                    st.externals.insert(x.session.clone(), *x);
+                }
                 Rec::Spawn(sp) => {
                     let sp = *sp;
                     st.spawns.insert(
@@ -189,6 +193,7 @@ impl Node {
                             watch: watch::channel(sp.phase.clone()).0,
                             p: sp,
                             waiters: watch::channel(0).0,
+                            cancel: watch::channel(false).0,
                         },
                     );
                 }
@@ -470,6 +475,14 @@ impl Node {
         }
         let ack = {
             let mut st = self.lock();
+            let local = self.host_id();
+            if let Some(e) = t
+                .edges
+                .iter()
+                .find(|e| e.to.host == local && st.externals.contains_key(&e.to.session))
+            {
+                return Err(self.not_promptable(&e.to.session));
+            }
             if let Some(cur) = st.topo.get(&t.workstream) {
                 if t.version < cur.version {
                     return Err(err(
@@ -489,7 +502,7 @@ impl Node {
                 }
             }
             let ws = t.workstream.clone();
-            let removed = t.peers.is_empty() && t.edges.is_empty();
+            let removed = t.is_removal();
             // Node members are this node's: a pushed list means nothing. A member leaves when
             // the pushed peers name it (it is a declared peer now) or the workstream goes.
             let mut pushed = t.clone();
@@ -572,9 +585,14 @@ impl Node {
 
     // ── peers ───────────────────────────────────────────────────────────────
 
+    /// `s` as a session of this host that may call the node: one Wasit runs, or an external
+    /// agent (see [`crate::external`]).
     pub(crate) fn local_session(&self, s: &str) -> Result<SessionId, RpcError> {
         let id = SessionId::parse(s)
             .ok_or_else(|| err(codes::UNKNOWN_SESSION, format!("not a session id: {s:?}")))?;
+        if self.is_external(s) {
+            return Ok(id);
+        }
         self.inner.sessions.snapshot(&id).map_err(|_| {
             err(
                 codes::UNKNOWN_SESSION,
@@ -733,7 +751,9 @@ impl Node {
         }
         self.local_session(&req.from)?;
         let from = self.me(&req.from);
-        let supervised = self.supervised();
+        // A gate needs a session to raise it on: an external sender's approvals are always
+        // held by the node (see `crate::approvals`), supervisor or not.
+        let gated = self.supervised() && !self.is_external(&req.from);
         let mut results = Vec::new();
         let mut acks = Vec::new();
         let mut gates = Vec::new();
@@ -863,6 +883,12 @@ impl Node {
                         continue;
                     }
                 }
+                if to.host == self.host_id() && st.externals.contains_key(&to.session) {
+                    let msg = self.not_promptable(&to.session).message;
+                    audits.push(audit_reject(codes::NOT_PROMPTABLE, &msg));
+                    results.push(reject(codes::NOT_PROMPTABLE, msg));
+                    continue;
+                }
                 if policy == EdgePolicy::Deny {
                     let msg = format!(
                         "rejected: delegation to {target} is not allowed (edge policy: deny)"
@@ -901,7 +927,7 @@ impl Node {
                 };
                 let state = match policy {
                     EdgePolicy::AlwaysAllow => TaskState::Queued,
-                    _ if supervised => TaskState::PendingApproval {
+                    _ if gated => TaskState::PendingApproval {
                         via: ApprovalVia::Gate,
                     },
                     _ => TaskState::PendingApproval {

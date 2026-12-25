@@ -841,6 +841,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1039,6 +1048,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.22+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
+dependencies = [
+ "indexmap",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1145,7 +1206,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "wasit-claude"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "serde_json",
  "wasit-core",
@@ -1154,7 +1215,7 @@ dependencies = [
 [[package]]
 name = "wasit-codex"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "serde_json",
  "wasit-core",
@@ -1163,7 +1224,7 @@ dependencies = [
 [[package]]
 name = "wasit-control"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1183,7 +1244,7 @@ dependencies = [
 [[package]]
 name = "wasit-core"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "base64",
  "fastrand",
@@ -1196,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "wasit-diag"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "serde",
  "serde_json",
@@ -1209,7 +1270,7 @@ dependencies = [
 [[package]]
 name = "wasit-fake-cli"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "base64",
  "libc",
@@ -1225,7 +1286,7 @@ dependencies = [
 [[package]]
 name = "wasit-opencode"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "getrandom",
  "serde_json",
@@ -1236,7 +1297,7 @@ dependencies = [
 [[package]]
 name = "wasit-process"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "libc",
  "tokio",
@@ -1246,7 +1307,7 @@ dependencies = [
 [[package]]
 name = "wasit-runtime"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "async-trait",
  "base64",
@@ -1272,7 +1333,7 @@ dependencies = [
 [[package]]
 name = "wasit-shim"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 dependencies = [
  "futures-core",
  "libc",
@@ -1288,7 +1349,7 @@ dependencies = [
 [[package]]
 name = "wasit-testkit"
 version = "0.2.0"
-source = "git+https://github.com/mewais/Wasit?branch=direct-links#bb0fc21930c64fc029c900377eb48d426687ca3a"
+source = "git+https://github.com/mewais/Wasit?branch=direct-links#9119cf081694739ca37280bc9985f0e34fd7ec54"
 
 [[package]]
 name = "wasl"
@@ -1340,6 +1401,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "toml",
+ "toml_edit",
  "tracing-subscriber",
  "wasit-control",
  "wasit-core",
@@ -1371,6 +1434,7 @@ dependencies = [
  "wasit-control",
  "wasit-core",
  "wasit-diag",
+ "wasit-process",
  "wasl-proto",
 ]
 
@@ -1692,6 +1756,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "zmij"

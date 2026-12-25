@@ -34,8 +34,10 @@
 
 #![forbid(unsafe_code)]
 
+mod approvals;
 mod delivery;
 mod diag;
+mod external;
 mod gate;
 mod journal;
 mod launch;
@@ -45,13 +47,17 @@ mod pair;
 mod pump;
 mod service;
 mod spawn;
+mod specs;
+#[cfg(test)]
+mod standalone_tests;
 mod state;
 mod transport;
 
+pub use external::{external_session_id, External};
 pub use launch::{TopologySpawnAuthority, WorkerMcp};
 pub use links::{
-    link_backoff, master_path, DirectTransport, Links, LinksConfig, LINK_BACKOFF_INITIAL,
-    LINK_BACKOFF_MAX,
+    host_key_alias, link_backoff, master_path, DirectTransport, Links, LinksConfig,
+    LINK_BACKOFF_INITIAL, LINK_BACKOFF_MAX,
 };
 pub use node::{Node, NodeConfig, MAX_WAIT};
 pub use node::{PeerNeed, PeerNeeds};

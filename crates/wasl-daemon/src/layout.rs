@@ -217,6 +217,11 @@ impl Layout {
             .unwrap_or_else(|| self.run.join("daemon.sock"))
     }
 
+    /// This host's standalone configuration, `<root>/wasl.toml` (see `config`).
+    pub fn config_file(&self) -> PathBuf {
+        crate::config::path_in(&self.root)
+    }
+
     /// The endpoint of direct peer links (block 3).
     pub fn peer_socket(&self) -> PathBuf {
         self.run.join("peer.sock")

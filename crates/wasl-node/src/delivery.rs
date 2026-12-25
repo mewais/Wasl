@@ -92,7 +92,13 @@ impl Node {
             }
             let known =
                 SessionId::parse(&session).is_some_and(|id| self.sessions().snapshot(&id).is_ok());
-            let state = if !known {
+            let state = if st.externals.contains_key(&session) {
+                // Refused at the sender too; this covers a sender whose graph names the
+                // agent without knowing it is external here.
+                TaskState::Failed {
+                    error: self.not_promptable(&session).message,
+                }
+            } else if !known {
                 TaskState::Failed {
                     error: format!("no session {session} on host {}", self.host_id()),
                 }

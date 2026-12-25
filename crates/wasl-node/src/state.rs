@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use wasit_core::Usage;
 use wasl_proto::{
-    AgentId, CancelRemoteRequest, Edge, EdgePolicy, End, EndCode, NodeMember, PeerCard,
-    SpawnDecision, SpawnEnded, SpawnLaunched, SpawnPlan, SpawnReply, SpawnSpec, Task, TaskBrief,
-    TaskId, TaskState, TaskView, Topology,
+    AgentId, ApprovalVia, CancelRemoteRequest, Edge, EdgePolicy, End, EndCode, NodeMember,
+    PeerCard, SpawnDecision, SpawnEnded, SpawnLaunched, SpawnPlan, SpawnReply, SpawnSpec, Task,
+    TaskBrief, TaskId, TaskState, TaskView, Topology,
 };
 
 /// A handoff gate raised on the sending session.
@@ -176,9 +176,14 @@ impl InRec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum SpawnPhase {
-    /// A spawn gate is (being) raised on the calling session.
+    /// Waiting for the human: through a spawn gate (being) raised on the calling session
+    /// (`via: gate`), or held by the node until someone answers with `wasl.spawn.decide`
+    /// (`via: elicitation`: no supervisor, or an external caller; `gate` is then never raised).
     Asking {
         gate: GateInfo,
+        /// Records written before held approvals existed are gates.
+        #[serde(default = "via_gate")]
+        via: ApprovalVia,
     },
     /// Approved; the supervisor is asked to launch it.
     Launching {
@@ -203,7 +208,22 @@ pub enum SpawnPhase {
     },
 }
 
+fn via_gate() -> ApprovalVia {
+    ApprovalVia::Gate
+}
+
 impl SpawnPhase {
+    /// Whether the node holds this request for an answer through `wasl.spawn.decide`.
+    pub fn is_held(&self) -> bool {
+        matches!(
+            self,
+            SpawnPhase::Asking {
+                via: ApprovalVia::Elicitation,
+                ..
+            }
+        )
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, SpawnPhase::Done { .. } | SpawnPhase::Failed { .. })
     }
@@ -308,6 +328,10 @@ pub struct SpawnRec {
     /// asks the human, the request is withdrawn unless one comes back within
     /// `NodeConfig::spawn_reattach_grace`.
     pub waiters: watch::Sender<usize>,
+    /// Set by `wasl.spawn.cancel` once the request was decided: a launch still waiting for
+    /// its launcher's route gives up (a launch call already in flight is not taken back).
+    /// Not journaled: the cancel is the caller's, gone with it on a restart.
+    pub cancel: watch::Sender<bool>,
 }
 
 /// Per receiving session: FIFO of queued tasks and the one being worked on.
@@ -343,6 +367,10 @@ pub struct State {
     /// Agents this node launched, per workstream, by agent id (see [`wasl_proto::launch`]).
     /// Kept apart from `topo`, which holds the topology as pushed.
     pub members: BTreeMap<String, BTreeMap<String, NodeMember>>,
+    /// The named launch specs other hosts may spawn workers from.
+    pub launch_specs: wasl_proto::LaunchSpecs,
+    /// External agents by session id (see [`crate::external`]).
+    pub externals: BTreeMap<String, crate::external::External>,
 }
 
 impl State {
@@ -470,6 +498,14 @@ impl State {
         for r in self.inbound.values().filter(|r| !r.p.reported) {
             owe(&r.p.task.from.host);
         }
+        // An approved spawn on another host waits for a route there.
+        for r in self.spawns.values() {
+            if let (SpawnPhase::Launching { .. }, Some(h)) = (&r.p.phase, &r.p.spec.host) {
+                if !h.trim().is_empty() {
+                    owe(h.trim());
+                }
+            }
+        }
         needs
     }
 
@@ -526,6 +562,7 @@ mod tests {
                 raised: false,
                 cursor: 0,
             },
+            via: ApprovalVia::Gate,
         };
         assert_eq!(persist(asking).ended(), None);
         let denied = SpawnPhase::failed(End::new(EndCode::Denied), "the human denied spawning w");

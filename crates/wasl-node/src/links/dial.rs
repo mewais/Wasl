@@ -45,6 +45,12 @@ impl Route {
     }
 }
 
+/// The name `host`'s pinned host keys are filed under (`HostKeyAlias`): a peer's key is pinned
+/// independently of the address it is reached at.
+pub fn host_key_alias(host: &str) -> String {
+    format!("wasl-{host}")
+}
+
 /// The shared ssh connection to `host` is looked for at `<master_dir>/l-<16 hex of
 /// sha256(host)>`: a fixed, short name (a socket path has a small length limit) that a person or
 /// a tool can compute for a host id without asking this node.
@@ -168,7 +174,7 @@ impl Dialer {
     /// The command of `route` to `host`: ssh (or the custom command), then the far bridge.
     pub fn argv(&self, host: &str, route: &Route) -> Vec<String> {
         let profile = SshProfile::PeerLink {
-            host_key_alias: format!("wasl-{host}"),
+            host_key_alias: host_key_alias(host),
         };
         let (mut argv, program) = match route {
             Route::Custom(c) => (c.clone(), "wasl".to_string()),

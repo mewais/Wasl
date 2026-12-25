@@ -27,6 +27,7 @@ fn launch_settings(root: &str) -> LaunchSettings {
         allowed_cwd_roots: vec![root.into()],
         defaults: MemberDefaults::default(),
         allow_from: vec![],
+        hosts: vec![],
     }
 }
 
@@ -81,6 +82,13 @@ async fn launch_settings_spawn_member_survives_restart_and_drops_when_promoted()
             .await
             .expect("topology set");
     }
+
+    let supervisor = RuntimeClient::connect_endpoint(
+        wasit_control::local_endpoint(&a.socket()),
+        hello("test", &a.host, "supervisor"),
+    )
+    .with_deadlines(Duration::from_secs(30), Duration::from_secs(30));
+    supervisor.list().await.expect("supervisor attached");
 
     let call = spawn_call(
         &a,
@@ -243,7 +251,7 @@ async fn launch_settings_refuse_disallowed_requests() {
         Err(wasit_control::CallError::Rpc(e)) => {
             assert_eq!(e.code, codes::SPAWN_REFUSED);
             assert!(
-                e.message.contains("workers on another host"),
+                e.message.contains("may not spawn workers on host other"),
                 "{}",
                 e.message
             );

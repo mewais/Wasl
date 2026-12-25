@@ -293,6 +293,19 @@ wasit_diag::diag_events! {
         /// The spawn authority was not reachable; the call is retried after `delay`.
         #[diag(ev = "wasl.spawn.authority_retry", lvl = debug)]
         SpawnAuthorityRetry { delay: Ms, error: ErrorInfo },
+        /// A spawn the node held for approval (no supervisor answers it) was answered through
+        /// `wasl.spawn.decide`; `choice` is the decision's choice id.
+        #[diag(ev = "wasl.spawn.decided")]
+        SpawnDecided { request: Ident, choice: Code },
+
+        // ── standalone ─────────────────────────────────────────────────────
+        /// A CLI session not run by Wasit attached as an external agent (its name is content
+        /// and is not recorded).
+        #[diag(ev = "wasl.external.attached")]
+        ExternalAttached { session: Ident },
+        /// The named launch specs were replaced; `specs` is how many there are now.
+        #[diag(ev = "wasl.launch_specs.set")]
+        LaunchSpecsSet { specs: u32 },
 
         // ── direct links ───────────────────────────────────────────────────
         /// One dial of one route to `host` starts (`route`: `custom`, `last_good`,

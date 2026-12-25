@@ -10,6 +10,7 @@ wasl-proto = { workspace = true }
 wasit-core = { workspace = true }
 wasit-diag = { workspace = true }
 wasit-control = { workspace = true }
+wasit-process = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

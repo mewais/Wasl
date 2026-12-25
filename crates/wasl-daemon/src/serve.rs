@@ -15,7 +15,8 @@
 //! 7. each part's `mount`, then 8. each part's `wrap`, in registration order;
 //! 9. the server, with admission; the node's supervision (a part's claim, else whoever
 //!    connects with a supervisor role);
-//! 10. the readiness line, then the starting lock is dropped;
+//! 10. the readiness line, then the starting lock is dropped, then `wasl.toml` is applied
+//!     (`file_supervisor`, a client of the endpoint, in the background);
 //! 11. serving both endpoints on the one server until a signal or `daemon.shutdown`.
 //!
 //! Shutdown: a replacement publishes `Restarting` on `daemon.events`; the listeners (and their
@@ -51,6 +52,7 @@ use crate::cli::Options;
 use crate::client;
 use crate::data_move;
 use crate::diag::{self, Role};
+use crate::file_supervisor::{ConfigService, FileSupervisor};
 use crate::layout::Layout;
 use crate::node_file::{self, HostIdentity};
 use crate::part::{DaemonPart, PartCtx, Supervision};
@@ -293,6 +295,15 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         Pairing::new(cfg, links.clone())
     };
 
+    // The file supervisor: `wasl.toml`, applied once ready (step 10) and on reload.
+    let file_supervisor = FileSupervisor::new(
+        layout.config_file(),
+        &layout.data.join("wasl"),
+        host_id.clone(),
+        socket.clone(),
+        client_hello(&built.build, &host_id),
+    );
+
     // 6. The core mux.
     let token = CancellationToken::new();
     let stopper = Stopper::new(token.clone());
@@ -346,6 +357,12 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             m.with(
                 wasl_proto::pair::PAIR_ROUTES.iter().copied(),
                 pairing.service(),
+            )
+        })
+        .and_then(|m| {
+            m.with(
+                crate::file_supervisor::ROUTES.iter().copied(),
+                Arc::new(ConfigService(file_supervisor.clone())),
             )
         })
         .and_then(|m| m.with(crate::service::ROUTES.iter().copied(), Arc::new(core)));
@@ -445,6 +462,15 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
     emit(WaslEvent::DaemonReady {
         pid: std::process::id(),
     });
+    // `wasl.toml`, once the endpoint serves (the supervisor is a client of it). A file that
+    // does not apply leaves the node as it was; `wasl reload` says why.
+    // Its workstreams follow this host's sessions from then on.
+    file_supervisor.watch_sessions();
+    tokio::spawn(async move {
+        if let Err(e) = file_supervisor.apply().await {
+            eprintln!("wasl: {}: {}", e.code, e.message);
+        }
+    });
     // Developer text (`WASL_LOG`): stderr only, never the diagnostics file.
     crate::diag::dev_line(format_args!(
         "serving {} at {} (pid {})",
@@ -533,6 +559,8 @@ async fn requested_and_told(stopper: &Stopper, events: &Events) {
 /// served under it.
 fn settle_host_id(o: &Options, layout: &Layout) -> Result<HostIdentity, ExitCode> {
     let identity = o
+        .clone()
+        .with_config_host_id(layout)
         .host_identity(layout)
         // The text quotes the ids given: only its size and fingerprint are recorded.
         .map_err(|e| failed("host_id", 2, foreign("host_id", &e), &e))?;

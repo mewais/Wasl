@@ -23,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
 use wasl_proto::diag::{count, emit, foreign, task, WaslEvent};
-use wasl_proto::{EdgeEvent, NodeMember, TaskId, Topology};
+use wasl_proto::{EdgeEvent, LaunchSpecs, NodeMember, TaskId, Topology};
 
 use crate::state::{InPersist, OutPersist, SpawnPersist};
 
@@ -56,6 +56,10 @@ pub enum Rec {
         workstream: String,
         agent: String,
     },
+    /// The named launch specs of this host (one record, replaced as a whole).
+    LaunchSpecs(Box<LaunchSpecs>),
+    /// A CLI session not run by Wasit that attached under `name` (see [`crate::external`]).
+    External(Box<crate::external::External>),
 }
 
 /// What a record replaces.
@@ -69,6 +73,9 @@ pub enum Key {
     Spawn(String),
     /// A node member: (workstream, agent id).
     Member(String, String),
+    LaunchSpecs,
+    /// An external agent, by name.
+    External(String),
 }
 
 impl Rec {
@@ -87,6 +94,9 @@ impl Rec {
                 Some(Ident::new(&member.request_id)),
             ),
             Rec::NodeMemberDropped { .. } => (Code::st("node_member_dropped"), None),
+            Rec::LaunchSpecs(_) => (Code::st("launch_specs"), None),
+            // Its session id, not its name (a name is content).
+            Rec::External(x) => (Code::st("external"), Some(Ident::new(&x.session))),
         }
     }
 
@@ -104,6 +114,8 @@ impl Rec {
             Rec::NodeMemberDropped { workstream, agent } => {
                 Key::Member(workstream.clone(), agent.clone())
             }
+            Rec::LaunchSpecs(_) => Key::LaunchSpecs,
+            Rec::External(x) => Key::External(x.name.clone()),
         }
     }
 }

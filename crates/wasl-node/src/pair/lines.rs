@@ -165,7 +165,11 @@ pub(crate) fn known_hosts(host: &str, keys: &[String]) -> Result<String, String>
     let mut out = String::new();
     for k in keys {
         let key = PublicKey::parse(k)?;
-        out.push_str(&format!("wasl-{host} {}\n", key.text()));
+        out.push_str(&format!(
+            "{} {}\n",
+            crate::links::host_key_alias(host),
+            key.text()
+        ));
     }
     Ok(out)
 }

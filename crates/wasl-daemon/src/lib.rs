@@ -10,8 +10,9 @@
 //! <bin> bridge   [same] [--no-start] [--peer --from <host> [--to <host>] [--forced] [--hopped]]
 //! <bin> stop     [--root <dir>] [--run-dir <dir>] [--socket <path>]
 //! <bin> identity [same as serve]
-//! <bin> mcp      --socket <path> --session <id>
+//! <bin> mcp      [--socket <path> | --root <dir> [--run-dir <dir>]] (--session <id> | --name <agent>)
 //! <bin> shim     <wasit-shim arguments>
+//! <bin> pair|peer|connect|session|gates|reload …   (standalone Wasl; see `commands`)
 //! <bin> <driver wrapper> …
 //! ```
 //!
@@ -56,8 +57,11 @@ pub mod part;
 
 mod adopt;
 mod cli;
+mod commands;
+mod config;
 mod data_move;
 mod diag;
+mod file_supervisor;
 mod hop;
 mod serve;
 mod service;
@@ -137,7 +141,10 @@ pub fn run(build: DaemonBuild) -> ExitCode {
         // developer asked for stderr output.
         wasit_diag::install_panic_hook(diag::developer());
         diag::panic_point();
-        return wasl_mcp::run(&rest, own_client_id());
+        return wasl_mcp::run_with(&rest, own_client_id(), mcp_ensure(&build));
+    }
+    if let Some(code) = commands::run(&build, &cmd, &rest) {
+        return code;
     }
     let known = matches!(cmd.as_str(), "serve" | "bridge" | "stop" | "identity");
     if !known {
@@ -215,10 +222,30 @@ pub(crate) fn own_client_id() -> Option<wasit_control::ClientId> {
 
 fn usage(build: &DaemonBuild) -> ExitCode {
     eprintln!(
-        "usage: {n} serve|bridge|stop|identity [--root <dir>] [--run-dir <dir>] [--socket <path>] [options] | {n} mcp --socket <path> --session <id> | {n} shim <args>",
+        "usage: {n} serve|bridge|stop|identity [--root <dir>] [--run-dir <dir>] [--socket <path>] [options] | {n} pair|peer|connect|session|gates|reload … | {n} mcp [--socket <path>] [--root <dir>] [--run-dir <dir>] (--session <id> | --name <agent>) | {n} shim <args>",
         n = build.name
     );
     ExitCode::from(2)
+}
+
+/// The `mcp` hook that finds or starts the machine daemon (automatic policy) when no socket
+/// is given, so `mcp --name <agent>` works without a daemon running beforehand. `None` when
+/// this build cannot make its own identity (then `mcp` needs `--socket`).
+fn mcp_ensure(build: &DaemonBuild) -> Option<wasl_mcp::EnsureDaemon> {
+    let defaults = Options::parse(&[], &build.parts, false).ok()?;
+    let built = build_parts(build, &defaults).ok()?;
+    let (own, build_id) = (built.identity, built.build);
+    Some(Box::new(move |at: wasl_mcp::DaemonLocation| {
+        Box::pin(async move {
+            let opts = Options {
+                root: at.root,
+                run_dir: at.run_dir,
+                ..defaults
+            };
+            let (info, _, _) = commands::ensure_running(&opts, own, &build_id).await?;
+            Ok(std::path::PathBuf::from(info.socket))
+        })
+    }))
 }
 
 /// Builds the parts these options enable, and the identity they make.

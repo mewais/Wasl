@@ -26,6 +26,10 @@ pub const SHUTDOWN: &str = "daemon.shutdown";
 /// Topic: [`DaemonEvent`]s, live only (no replay). Frames are sent before the goodbye so a
 /// subscriber learns why the connection is closing.
 pub const EVENTS: &str = "daemon.events";
+
+/// Re-read `wasl.toml` and apply it (→ [`crate::ConfigApplied`]; a file that does not parse or
+/// validate is refused with `config` and nothing is applied).
+pub const CONFIG_RELOAD: &str = "wasl.config.reload";
 /// Client feature a client must advertise in its hello. A daemon refuses clients without it
 /// with an "update the client" error, because such a client predates the replacement rules.
 pub const CLIENT_FEATURE: &str = "wasl.daemon/1";

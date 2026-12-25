@@ -512,6 +512,29 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["request", "error"],
         ),
         (
+            WaslEvent::SpawnDecided {
+                request: id("r1"),
+                choice: Code::st("allow_once"),
+            },
+            "wasl.spawn.decided",
+            "info",
+            vec!["request", "choice"],
+        ),
+        (
+            WaslEvent::ExternalAttached {
+                session: id("abcdefghijkl"),
+            },
+            "wasl.external.attached",
+            "info",
+            vec!["session"],
+        ),
+        (
+            WaslEvent::LaunchSpecsSet { specs: 2 },
+            "wasl.launch_specs.set",
+            "info",
+            vec!["specs"],
+        ),
+        (
             WaslEvent::SpawnAuthorityRetry {
                 delay: Ms(200),
                 error: err(),

@@ -153,7 +153,8 @@ runs one daemon, on one endpoint, `<run>/daemon.sock` (layout: Wasit ARCHITECTUR
   `wasl serve` that finds a daemon exits with 3 unless it may replace it. `mcp`, `shim` and the
   drivers' wrappers never start or replace a daemon.
 - **Commands and flags.** `serve`, `bridge`, `stop`, `identity` (the identity the binary would
-  serve with these flags; nothing is started), `mcp`, `shim`, and the binary's own. Core flags:
+  serve with these flags; nothing is started), `mcp`, `shim`, the user commands below, and the
+  binary's own. Core flags:
   `--root` (default `~/.wasl`), `--run-dir`, `--socket`, `--host-id`, `--adopt-host-id`,
   `--driver-bin`,
   `--driver-env`, the timeout flags, and each part's flags. An unknown flag is an error; `--data`
@@ -171,8 +172,39 @@ runs one daemon, on one endpoint, `<run>/daemon.sock` (layout: Wasit ARCHITECTUR
   §4.1). Two daemons sharing a data directory share the id: give one a fresh data directory.
 - **Clients.** Each client installation carries a client id in its hello (Wasit §4.1); the
   node answers a repeated `wasl.task.decide` with `already_answered`.
-- **Not yet** (later blocks): node-to-node direct
-  links (`peer.sock`, the `links/` directory), pairing, and removal of the relay.
+- **Standalone configuration** (`config.rs`, `file_supervisor.rs`). `<root>/wasl.toml` is
+  read and validated whole (`toml`, with spans: every error is `<file>:<line>: <message>`;
+  unknown keys are errors; the file must be owner-only, mode within `0600`, else `config`) before
+  anything is applied. The file supervisor is a core feature (it runs under `marsad-agent` too)
+  and a client of the daemon's own endpoint with role `file-supervisor`, which is not a
+  supervisor role: it pushes what any local client could. It applies once the daemon is ready
+  and on `wasl.config.reload` (→ `ConfigApplied`), never by watching the file. Order: launch
+  specs (`wasl.launch_specs.set`, when they differ); each changed `[peers.<h>]` (address →
+  `wasl.links.set_candidates`, `command` → `wasl.link.set_connection`); each `[[workstream]]`
+  as workstream `file:<name>`, resolved against the host's sessions (a local name is a session
+  id, else a session's name, else the external agent of that name, whose id the name fixes) and
+  pushed with `wasl.topology.set`. `<data>/wasl/file-supervisor.json` keeps, per workstream, the
+  hash of its resolved graph and its version (bumped only when the hash changes, so an unchanged
+  reload reports `changed: false`), the hash of each peer entry, and `custom_from_file`: a reload
+  clears only a custom connection the file set, so one set with `wasl peer set-connection`
+  survives. A workstream that does not resolve (an edge into a name no session has, an ambiguous
+  name) or that the node refuses is skipped with a warning and what was in force stays; one the
+  file no longer declares is removed. `host_id` seeds the host id on a first start only (when no
+  `--host-id` is given); a later difference is a reload warning.
+- **User commands** (`commands/`): `pair`, `peer authorize|set-connection|test|status`,
+  `connect`, `session new|adopt`, `gates`, `reload`; each ensures the daemon first and talks to
+  it as a client. `pair` is one interactive ssh login (`ssh_argv(…, Isolated, Interactive)`, ssh
+  prompting on the terminal) running `peer authorize` on the far host, with one JSON line each
+  way (far host id and program → `wasl.pair.create`'s public key → `wasl.pair.accept`'s result);
+  it then appends `[peers.<B>]` with `toml_edit` (the rest of the file is kept byte for byte; an
+  existing block with another target is warned about and left), reloads, and
+  `wasl.pair.pin{test: true}`. `connect` runs `ssh_argv(route, SignInTty{master_path},
+  Interactive)` on the terminal for the link's last good (else first) candidate without the pair
+  identity, and on exit 0 `wasl.link.retry`. `gates` connects with role `supervisor` and lists
+  the handoff and spawn gates of `host.sessions` snapshots plus `wasl.approvals`; it answers with
+  `session.command` `answer_gate`, `wasl.task.decide` or `wasl.spawn.decide`. `session new|adopt`
+  picks the session id itself so the injected `wasl mcp --socket … --session <id>` names it
+  (`adopt`: `ResumeRequest::Resume`).
 
 ## Diagnostics
 

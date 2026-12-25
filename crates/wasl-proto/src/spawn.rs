@@ -13,7 +13,11 @@
 //! topology. Both supervisor calls are idempotent by [`SpawnRequest::request_id`], which the
 //! caller reuses when it retries, so a restart anywhere never starts the agent twice.
 //!
-//! Without a supervisor (standalone Wasl) the node answers [`codes::SPAWN_UNAVAILABLE`].
+//! Without a supervisor, a workstream with launch settings plans and launches on the node
+//! itself; when such a spawn needs approval and no supervisor is attached to answer a gate,
+//! `wasl.spawn` returns [`crate::standalone::codes::SPAWN_NEEDS_APPROVAL`] and the caller
+//! answers with [`crate::standalone::methods::SPAWN_DECIDE`] (see [`crate::standalone`]).
+//! With neither, the node answers [`codes::SPAWN_UNAVAILABLE`].
 
 use serde::{Deserialize, Serialize};
 use wasit_core::{ChoiceText, GateChoice, GateChoiceKind, GateDecision, GateOwner};
@@ -50,6 +54,10 @@ pub struct SpawnSpec {
     /// Never later than the deadline of the task the caller is working on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_secs: Option<u64>,
+    /// Name of a launch spec of `host` (another host): the worker is started there from it
+    /// ([`crate::standalone::methods::NODE_SPAWN`]). Ignored for this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
 }
 
 /// `wasl.spawn` (MCP front-end → node). Waits for the human's decision.

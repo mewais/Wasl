@@ -17,9 +17,10 @@ use wasit_diag::{Code, Ms};
 use wasl_proto::diag::{emit, WaslEvent};
 use wasl_proto::{
     methods, topics, CancelRemoteRequest, CancelRequest, DecideRequest, DelegateRequest,
-    DeliverRequest, DismissAsk, DismissRequest, MessageRequest, PeerStatusReply, PeerStatusRequest,
-    PeersRequest, Side, SpawnAsk, SpawnCancel, SpawnLaunch, SpawnRequest, SpawnableAsk, TaskEvent,
-    TaskIds, TaskView, Topology, UpdateRequest, WaitRequest,
+    DeliverRequest, DismissAsk, DismissRequest, ExternalAttach, MessageRequest, NodeDismissRequest,
+    NodeSpawnRequest, PeerStatusReply, PeerStatusRequest, PeersRequest, Side, SpawnAsk,
+    SpawnCancel, SpawnDecide, SpawnLaunch, SpawnRequest, SpawnableAsk, TaskEvent, TaskIds,
+    TaskView, Topology, UpdateRequest, WaitRequest,
 };
 
 use crate::journal::{Entry, Rec};
@@ -54,6 +55,8 @@ const PEER_METHODS: &[&str] = &[
     methods::NODE_UPDATE,
     methods::NODE_CANCEL,
     methods::NODE_PEER_STATUS,
+    methods::NODE_SPAWN,
+    methods::NODE_DISMISS,
 ];
 
 /// The service a direct link from another host is served: [`PEER_METHODS`] addressed to this
@@ -142,6 +145,18 @@ impl PeerNodeService {
                     ));
                 }
                 ok(PeerStatusRequest { sessions })
+            }
+            methods::NODE_SPAWN => {
+                let r: NodeSpawnRequest = params(p.clone())?;
+                crate::launch::admit_node_spawn(&st, from, &r)
+                    .map_err(|why| link_refused(method, &why))?;
+                Ok(p)
+            }
+            methods::NODE_DISMISS => {
+                let r: NodeDismissRequest = params(p.clone())?;
+                crate::launch::admit_node_dismiss(&st, from, &r)
+                    .map_err(|why| link_refused(method, &why))?;
+                Ok(p)
             }
             other => Err(link_refused(other, "not a node-to-node method")),
         }
@@ -257,6 +272,12 @@ impl NodeService {
                 .serving_authority()?
                 .spawnable(params::<SpawnableAsk>(p)?)
                 .await?),
+            methods::LAUNCH_SPECS_SET => ok(n.set_launch_specs(params(p)?).await?),
+            methods::LAUNCH_SPECS_GET => ok(n.launch_specs()),
+            methods::NODE_SPAWN => ok(n.node_spawn(params::<NodeSpawnRequest>(p)?).await?),
+            methods::NODE_DISMISS => ok(n.node_dismiss(params::<NodeDismissRequest>(p)?).await?),
+            methods::SPAWN_DECIDE => ok(n.decide_spawn(params::<SpawnDecide>(p)?).await?),
+            methods::EXTERNAL_ATTACH => ok(n.attach_external(params::<ExternalAttach>(p)?).await?),
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -272,6 +293,7 @@ const QUIET: &[&str] = &[
     methods::NODE_PEER_STATUS,
     methods::NODE_UPDATE,
     methods::SUPERVISOR_SPAWNABLE,
+    methods::LAUNCH_SPECS_GET,
 ];
 
 /// Records how a request ended: its method and time, and on failure its error code (never the
@@ -308,6 +330,9 @@ impl Service for NodeService {
         _params: Value,
         from: Option<Cursor>,
     ) -> Result<EventStream, RpcError> {
+        if topic == topics::APPROVALS {
+            return Ok(self.node.subscribe_approvals());
+        }
         if ![topics::TASKS, topics::EDGES, topics::SPAWNS].contains(&topic) {
             return Err(RpcError::topic_not_found(topic));
         }

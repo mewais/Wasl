@@ -28,7 +28,10 @@
 //! | [`methods::SUPERVISOR_DISMISS`] | [`DismissAsk`] | [`DismissReply`] | node → spawn authority |
 //! | [`methods::SUPERVISOR_SPAWNABLE`] | [`SpawnableAsk`] | [`Spawnable`] | node → spawn authority |
 //!
-//! Errors are `RpcError`s; Wasl-specific codes are in [`codes`].
+//! Standalone methods (external agents, node-held approvals, launch specs, remote spawn,
+//! config reload) are listed in [`standalone`].
+//!
+//! Errors are `RpcError`s; Wasl-specific codes are in [`codes`] (and [`standalone::codes`]).
 //!
 //! # Topics (`Subscribe.topic` → payload; cursor = the node journal's sequence number)
 //!
@@ -61,6 +64,7 @@ pub mod launch;
 pub mod links;
 pub mod pair;
 pub mod spawn;
+pub mod standalone;
 pub use end::{bounded, End, EndCode, END_DETAIL_MAX};
 pub use launch::{LaunchSettings, MemberDefaults, NodeMember, SpawnPolicy};
 pub use links::{
@@ -79,6 +83,11 @@ pub use spawn::{
     DismissReply, DismissRequest, SpawnApproval, SpawnAsk, SpawnCancel, SpawnDecision, SpawnDriver,
     SpawnEnded, SpawnHost, SpawnLaunch, SpawnLaunched, SpawnPlan, SpawnReply, SpawnRequest,
     SpawnSpec, Spawnable, SpawnableAsk,
+};
+pub use standalone::{
+    Approval, ApprovalKind, ApprovalsEvent, ClaimSignIn, ConfigApplied, DecideAck, ExternalAttach,
+    ExternalAttached, LaunchSpecs, NodeDismissRequest, NodeSpawnReply, NodeSpawnRequest,
+    SignInClaim, SpawnDecide, APPROVAL_SUMMARY_MAX,
 };
 
 /// Method names.
@@ -110,6 +119,23 @@ pub mod methods {
     pub const SUPERVISOR_SPAWN_LAUNCH: &str = "wasl.supervisor.spawn_launch";
     pub const SUPERVISOR_DISMISS: &str = "wasl.supervisor.dismiss";
     pub const SUPERVISOR_SPAWNABLE: &str = "wasl.supervisor.spawnable";
+    /// Replace every named launch spec ([`crate::LaunchSpecs`]; journaled, full replace).
+    /// Daemon endpoint only.
+    pub const LAUNCH_SPECS_SET: &str = "wasl.launch_specs.set";
+    /// The launch specs in force. Daemon endpoint only.
+    pub const LAUNCH_SPECS_GET: &str = "wasl.launch_specs.get";
+    /// Another host's node asks this one to start a worker from a named launch spec
+    /// ([`crate::NodeSpawnRequest`] → [`crate::NodeSpawnReply`]; peer gate).
+    pub const NODE_SPAWN: &str = "wasl.node.spawn";
+    /// Another host's node stops a worker it had this node start
+    /// ([`crate::NodeDismissRequest`] → [`crate::DismissReply`]; peer gate).
+    pub const NODE_DISMISS: &str = "wasl.node.dismiss";
+    /// The answer to a spawn the node holds for approval ([`crate::SpawnDecide`] →
+    /// [`crate::DecideAck`]).
+    pub const SPAWN_DECIDE: &str = "wasl.spawn.decide";
+    /// A CLI session not run by Wasit joins as an external agent ([`crate::ExternalAttach`]
+    /// → [`crate::ExternalAttached`]).
+    pub const EXTERNAL_ATTACH: &str = "wasl.external.attach";
 }
 
 /// Topic names.
@@ -117,6 +143,8 @@ pub mod topics {
     pub const TASKS: &str = "wasl.tasks";
     pub const EDGES: &str = "wasl.edges";
     pub const SPAWNS: &str = "wasl.spawns";
+    /// [`crate::ApprovalsEvent`]s: the approvals the node holds itself (not resumable).
+    pub const APPROVALS: &str = "wasl.approvals";
 }
 
 /// The route prefix the node serves (register it in a `ServiceMux`).
@@ -168,6 +196,14 @@ pub mod codes {
     pub const SPAWN_EXPIRED: &str = "spawn_expired";
     /// The agent named was not spawned by the caller.
     pub const NOT_SPAWNED_BY_CALLER: &str = "not_spawned_by_caller";
+    /// No supervisor answers this spawn: the caller asks its human, answers with
+    /// [`methods::SPAWN_DECIDE`] and sends the same `wasl.spawn` again. Data: the
+    /// [`crate::SpawnPlan`].
+    pub const SPAWN_NEEDS_APPROVAL: &str = "spawn_needs_approval";
+    /// The target is an external agent: it can send, but nothing can prompt it.
+    pub const NOT_PROMPTABLE: &str = "not_promptable";
+    /// A session run by Wasit already holds the id an external name maps to.
+    pub const EXTERNAL_TAKEN: &str = "external_taken";
 }
 
 // ── Addresses ───────────────────────────────────────────────────────────────
@@ -360,6 +396,15 @@ pub struct Topology {
     /// Keyed by the member's agent id (`host/session`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub node_members: std::collections::BTreeMap<String, NodeMember>,
+}
+
+impl Topology {
+    /// Whether setting this topology removes its workstream from the node: no peers, no
+    /// edges and no `launch`. A workstream with launch settings but no agents yet is a valid,
+    /// empty one (its agents may still be spawned into it), not a removal.
+    pub fn is_removal(&self) -> bool {
+        self.peers.is_empty() && self.edges.is_empty() && self.launch.is_none()
+    }
 }
 
 /// Result of [`methods::TOPOLOGY_SET`].
@@ -909,6 +954,32 @@ pub struct EdgeEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topology_is_a_removal_only_without_peers_edges_and_launch() {
+        let empty: Topology = serde_json::from_value(serde_json::json!({
+            "workstream": "ws", "version": 1
+        }))
+        .unwrap();
+        assert!(empty.is_removal());
+        let launch: launch::LaunchSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let launchable = Topology {
+            launch: Some(launch),
+            ..empty.clone()
+        };
+        assert!(
+            !launchable.is_removal(),
+            "launch settings keep an empty workstream"
+        );
+        let edged = Topology {
+            edges: vec![serde_json::from_value(serde_json::json!({
+                "from": "h/a", "to": "h/b"
+            }))
+            .unwrap()],
+            ..empty
+        };
+        assert!(!edged.is_removal());
+    }
 
     #[test]
     fn agent_ids_round_trip_as_strings() {

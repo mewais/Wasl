@@ -16,6 +16,7 @@
 //! | [`methods::LINK_RETRY`] | [`LinkHostRequest`] | [`LinkView`] |
 //! | [`methods::LINK_TEST`] | [`LinkTestRequest`] | [`LinkTestOutcome`] |
 //! | [`methods::LINK_STATUS`] | [`LinkStatusRequest`] | [`LinksStatus`] |
+//! | [`methods::LINK_CLAIM_SIGN_IN`] | [`crate::ClaimSignIn`] | [`crate::SignInClaim`] |
 //!
 //! [`topics::LINKS`] (not resumable: a subscription starts with [`LinksEvent::Snapshot`]).
 
@@ -35,6 +36,9 @@ pub mod methods {
     pub const LINK_TEST: &str = "wasl.link.test";
     /// The view of one link or of all.
     pub const LINK_STATUS: &str = "wasl.link.status";
+    /// Claim the one interactive sign-in of a link's `needs_connection` episode
+    /// ([`crate::ClaimSignIn`] → [`crate::SignInClaim`]).
+    pub const LINK_CLAIM_SIGN_IN: &str = "wasl.link.claim_sign_in";
 }
 
 /// Topic names.
@@ -188,6 +192,10 @@ pub struct LinkView {
     /// at this path the link rides it first (and a master appearing there dials a link that
     /// waits). Rides the full login of whoever started the master, not the pair key.
     pub master_path: String,
+    /// Counts the link's entries into `needs_connection` (0 before the first): one interactive
+    /// sign-in is offered per episode (`wasl.link.claim_sign_in`).
+    #[serde(default)]
+    pub episode: u64,
 }
 
 /// An event of [`topics::LINKS`].
@@ -327,10 +335,11 @@ mod tests {
             },
             owed: 2,
             master_path: "/run/ssh/l-0".into(),
+            episode: 3,
         };
         assert_eq!(
             serde_json::to_value(&v).unwrap(),
-            serde_json::json!({"host":"b","state":"needs_connection","code":"no_candidates","owed":2,"master_path":"/run/ssh/l-0"})
+            serde_json::json!({"host":"b","state":"needs_connection","code":"no_candidates","owed":2,"master_path":"/run/ssh/l-0","episode":3})
         );
         let e = LinksEvent::Changed {
             link: LinkView {
@@ -340,6 +349,7 @@ mod tests {
                 },
                 owed: 0,
                 master_path: String::new(),
+                episode: 0,
             },
         };
         let j = serde_json::to_value(&e).unwrap();
