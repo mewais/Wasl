@@ -622,6 +622,21 @@ impl Daemon {
     }
 }
 
+/// Wait for the spawn gate of request id `rid` on session `on`.
+pub async fn wait_spawn_gate(d: &Daemon, on: &AgentId, rid: &str) -> GateRequest {
+    let want = spawn_request_id(rid);
+    let s = d
+        .wait_snapshot(&sid(on), "spawn gate", |s| {
+            s.pending_gates.iter().any(|g| g.gate.request_id() == want)
+        })
+        .await;
+    s.pending_gates
+        .into_iter()
+        .find(|g| g.gate.request_id() == want)
+        .unwrap()
+        .gate
+}
+
 pub fn sid(a: &AgentId) -> SessionId {
     SessionId(a.session.clone())
 }
@@ -694,6 +709,8 @@ pub fn topology(
             .collect(),
         limits,
         paused: false,
+        launch: None,
+        node_members: Default::default(),
     }
 }
 

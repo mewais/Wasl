@@ -49,6 +49,7 @@ use crate::client;
 use crate::data_move;
 use crate::diag::{self, Role};
 use crate::layout::Layout;
+use crate::node_file::{self, HostIdentity};
 use crate::part::{DaemonPart, PartCtx, Supervision};
 use crate::service::{DaemonService, Events, Stopper};
 
@@ -121,8 +122,20 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             return code;
         }
     }
-    let host_id = o.host_id();
-    let hello = client_hello(&built.build, &host_id);
+    // The host id is stored before the endpoint is bound; while the data move is undecided
+    // that waits for step 3 (the probe below then names this node by its stored id or host
+    // name, which only the running daemon's admission sees).
+    let mut identity = None;
+    if !move_pending {
+        match settle_host_id(&o, &layout) {
+            Ok(i) => identity = Some(i),
+            Err(code) => return code,
+        }
+    }
+    let probe_host = identity
+        .as_ref()
+        .map_or_else(|| node_file::helper_host_id(&layout), |i| i.host_id.clone());
+    let hello = client_hello(&built.build, &probe_host);
     let socket = layout.socket();
 
     // 1. The starting lock, then the endpoint.
@@ -157,6 +170,14 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
             return code;
         }
     }
+    let identity = match identity {
+        Some(i) => i,
+        None => match settle_host_id(&o, &layout) {
+            Ok(i) => i,
+            Err(code) => return code,
+        },
+    };
+    let host_id = identity.host_id.clone();
     let cfg = match o.runtime_config(&layout, &built.build) {
         Ok(c) => c,
         Err(e) => return failed("config", 2, diag::ours("config", &e), e),
@@ -171,6 +192,12 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         data: HomePath::new(&layout.data),
         socket: HomePath::new(&socket),
     });
+    if let Some(flag) = &identity.ignored_flag {
+        emit(WaslEvent::DaemonHostIdFlagIgnored {
+            stored: Ident::new(&host_id),
+            flag: Ident::new(flag),
+        });
+    }
     data_move::record(&moved);
     if !matches!(moved, data_move::Outcome::Own) {
         crate::diag::dev_line(format_args!("legacy data: {moved:?}"));
@@ -214,6 +241,17 @@ async fn serve_until_stopped(built: Built, o: Options) -> ExitCode {
         Ok(p) => p,
         Err(e) => return failed("executable", 1, ErrorInfo::io(&e), e),
     };
+    // Workstreams with launch settings spawn workers here; each worker gets this daemon's
+    // Wasl MCP front-end, bound to its own session id.
+    {
+        let (exe, socket) = (exe.clone(), socket.clone());
+        node.enable_local_launch(
+            discovery.clone(),
+            Arc::new(move |sid| {
+                wasl_mcp::mcp_server_config(&exe, &["mcp".to_string()], &socket, sid.as_str())
+            }),
+        );
+    }
 
     // 6. The core mux.
     let token = CancellationToken::new();
@@ -418,9 +456,25 @@ async fn requested_and_told(stopper: &Stopper, events: &Events) {
     }
 }
 
+/// Resolves this node's host id and stores it in `node.json` (atomically) before anything is
+/// served under it.
+fn settle_host_id(o: &Options, layout: &Layout) -> Result<HostIdentity, ExitCode> {
+    let identity = o
+        .host_identity(layout)
+        // The text quotes the ids given: only its size and fingerprint are recorded.
+        .map_err(|e| failed("host_id", 2, foreign("host_id", &e), &e))?;
+    node_file::write_node_file(layout, &identity.host_id)
+        .map_err(|e| failed("host_id", 1, ErrorInfo::io(&e), &e))?;
+    Ok(identity)
+}
+
 /// The hello this daemon's own client calls (probing a running daemon) carry.
 pub(crate) fn client_hello(build: &str, host_id: &str) -> Hello {
-    Hello::new(build, host_id, "cli").with_features([CLIENT_FEATURE])
+    let hello = Hello::new(build, host_id, "cli").with_features([CLIENT_FEATURE]);
+    match crate::own_client_id() {
+        Some(c) => hello.with_client(c),
+        None => hello,
+    }
 }
 
 /// Binds `socket` under its instance lock. When a daemon holds it, that daemon is replaced if
@@ -577,7 +631,8 @@ pub(crate) async fn info_without_serving(
 ) -> DaemonInfo {
     let mut info = DaemonInfo {
         identity: built.identity.clone(),
-        host_id: o.host_id(),
+        // What a start would choose (nothing is written: no daemon is started).
+        host_id: o.helper_host_id(layout),
         machine: layout.machine.clone(),
         data_dir: layout.data.display().to_string(),
         pid: std::process::id(),

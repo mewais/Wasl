@@ -178,7 +178,7 @@ pub async fn ensure_daemon(spec: EnsureSpec) -> Result<Ensured, EnsureError> {
     loop {
         let running = find_running(&spec.layout, &spec.hello).await?;
         let Some((socket, info)) = running else {
-            match start(&spec).await? {
+            match start(&spec, &[]).await? {
                 Some(now) => return Ok(Ensured::Started(now)),
                 None => {
                     wait_for_holder(&spec, &mut told).await?;
@@ -198,7 +198,16 @@ pub async fn ensure_daemon(spec: EnsureSpec) -> Result<Ensured, EnsureError> {
                 )
                 .await
                 .map_err(EnsureError::Stop)?;
-                if let Some(now) = start(&spec).await? {
+                // The replacement keeps this node's host id even when its data directory
+                // has no `node.json` yet (see `node_file`).
+                // (An id this build would refuse — an old daemon's — is not passed on.)
+                let adopt: Vec<OsString> = if crate::node_file::check_host_id(&info.host_id).is_ok()
+                {
+                    vec!["--adopt-host-id".into(), (&info.host_id).into()]
+                } else {
+                    Vec::new()
+                };
+                if let Some(now) = start(&spec, &adopt).await? {
                     return Ok(Ensured::Replaced {
                         was: info.identity,
                         now,
@@ -246,11 +255,11 @@ async fn wait_for_holder(spec: &EnsureSpec, told: &mut bool) -> Result<(), Ensur
     Ok(())
 }
 
-/// Starts this build and reads its `daemon.info`; `None` when another start won (look again).
-async fn start(spec: &EnsureSpec) -> Result<Option<DaemonInfo>, EnsureError> {
+/// Starts this build (`extra` after its arguments) and reads its `daemon.info`; `None` when another start won (look again).
+async fn start(spec: &EnsureSpec, extra: &[OsString]) -> Result<Option<DaemonInfo>, EnsureError> {
     let started = start_detached(StartSpec {
         exe: spec.exe.clone(),
-        args: spec.args.clone(),
+        args: spec.args.iter().chain(extra).cloned().collect(),
         env: spec.env.clone(),
         log: spec.layout.log(),
         log_max_bytes: LOG_MAX_BYTES,

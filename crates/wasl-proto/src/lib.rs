@@ -15,7 +15,7 @@
 //! | [`methods::TASK_STATUS`] | [`TaskIds`] | [`TaskStates`] | MCP front-end, supervisor |
 //! | [`methods::TASK_WAIT`] | [`WaitRequest`] | [`TaskStates`] | MCP front-end |
 //! | [`methods::TASK_CANCEL`] | [`CancelRequest`] | [`TaskBrief`] | MCP front-end, supervisor |
-//! | [`methods::TASK_DECIDE`] | [`DecideRequest`] | [`TaskBrief`] | MCP front-end (standalone elicitation) |
+//! | [`methods::TASK_DECIDE`] | [`DecideRequest`] | [`DecideReply`] | MCP front-end (standalone elicitation) |
 //! | [`methods::TASKS_LIST`] | — | [`TaskList`] | supervisor |
 //! | [`methods::NODE_DELIVER`] | [`DeliverRequest`] | [`Ack`] | node → node |
 //! | [`methods::NODE_UPDATE`] | [`UpdateRequest`] | [`Ack`] | node → node |
@@ -57,8 +57,10 @@ use wasit_core::{ChoiceText, GateChoice, GateChoiceKind, GateDecision, Usage};
 pub mod daemon;
 pub mod diag;
 pub mod end;
+pub mod launch;
 pub mod spawn;
 pub use end::{bounded, End, EndCode, END_DETAIL_MAX};
+pub use launch::{LaunchSettings, MemberDefaults, NodeMember, SpawnPolicy};
 pub use spawn::{
     is_spawn_refusal, spawn_choice, spawn_choices, spawn_gate, spawn_request_id, DismissAsk,
     DismissReply, DismissRequest, SpawnApproval, SpawnAsk, SpawnCancel, SpawnDecision, SpawnDriver,
@@ -318,6 +320,12 @@ impl Default for Limits {
 /// versioned: a push with an older version than the one in force is refused, the same version
 /// is a no-op. Empty `peers` and `edges` remove the workstream. While `paused`, new delegations
 /// in the workstream are rejected ([`codes::PAUSED`]); tasks already created carry on.
+///
+/// `launch` lets the workstream's agents spawn workers on their node (see [`launch`]); the
+/// agents a node launched are its `node_members`, which only nodes fill in: a pushed
+/// topology's are ignored. [`methods::TOPOLOGY_GET`] returns the effective graph — the pushed
+/// peers and edges plus each member's card and its `spawned_by → agent` edge — together with
+/// the members.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Topology {
@@ -331,6 +339,11 @@ pub struct Topology {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchSettings>,
+    /// Keyed by the member's agent id (`host/session`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub node_members: std::collections::BTreeMap<String, NodeMember>,
 }
 
 /// Result of [`methods::TOPOLOGY_SET`].
@@ -788,6 +801,18 @@ pub struct CancelRequest {
 pub struct DecideRequest {
     pub id: TaskId,
     pub decision: HandoffDecision,
+}
+
+/// Result of [`methods::TASK_DECIDE`]: the task as it stands. `already_answered` when the task
+/// had been decided before this call (by anyone, this caller included): the decision given
+/// here was not applied and nothing was recorded for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DecideReply {
+    #[serde(default)]
+    pub already_answered: bool,
+    #[serde(flatten)]
+    pub brief: TaskBrief,
 }
 
 /// Result of [`methods::TASKS_LIST`].

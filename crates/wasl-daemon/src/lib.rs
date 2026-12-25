@@ -5,7 +5,8 @@
 //! through parts.
 //!
 //! ```text
-//! <bin> serve    [--root <dir>] [--run-dir <dir>] [--socket <path>] [--host-id <id>] [options]
+//! <bin> serve    [--root <dir>] [--run-dir <dir>] [--socket <path>] [--host-id <id>]
+//!                [--adopt-host-id <id>] [options]
 //! <bin> bridge   [same] [--no-start]
 //! <bin> stop     [--root <dir>] [--run-dir <dir>] [--socket <path>]
 //! <bin> identity [same as serve]
@@ -26,6 +27,11 @@
 //! * `mcp` is the stdio MCP server an agent CLI launches (see `wasl-mcp`); `shim` the
 //!   per-session process holder; a driver's wrapper name runs that wrapper.
 //!
+//! The host id is chosen once and stored in `<data>/node.json` (see [`node_file`]): on a first
+//! start `--adopt-host-id` (what a replacing daemon is started with), else `--host-id`, else
+//! the machine's host name; afterwards the stored id wins and a differing `--host-id` is
+//! ignored (and recorded).
+//!
 //! Options: `--driver-bin <driver>=<path>`, `--driver-env <driver>=<KEY>=<VALUE>`
 //! (repeatable), `--handshake-timeout-ms N`, `--command-timeout-ms N`, `--stop-grace-ms N`,
 //! `--spawn-wait-ms N` (how long a spawn request waits for an unreachable supervisor),
@@ -34,6 +40,7 @@
 
 pub mod client;
 pub mod layout;
+pub mod node_file;
 pub mod part;
 
 mod adopt;
@@ -55,6 +62,7 @@ use wasl_proto::diag::{emit, foreign, WaslEvent};
 
 pub use client::{ensure_daemon, identity_of_exe, probe, stop, EnsureError, EnsureSpec, Ensured};
 pub use layout::{default_root, machine_key, Layout, Legacy};
+pub use node_file::{resolve_host_id, HostIdSource, HostIdentity};
 pub use part::{
     AlreadyClaimed, DaemonPart, FlagSpec, PartArgs, PartBuild, PartCtx, PartError, PartSpec,
     Supervision, SupervisionClaim,
@@ -117,7 +125,7 @@ pub fn run(build: DaemonBuild) -> ExitCode {
         // developer asked for stderr output.
         wasit_diag::install_panic_hook(diag::developer());
         diag::panic_point();
-        return wasl_mcp::run(&rest);
+        return wasl_mcp::run(&rest, own_client_id());
     }
     let known = matches!(cmd.as_str(), "serve" | "bridge" | "stop" | "identity");
     if !known {
@@ -171,6 +179,26 @@ pub fn run(build: DaemonBuild) -> ExitCode {
         rt.shutdown_background();
     }
     code
+}
+
+/// This installation's client id (`<default root>/client_id`, created on first use), carried
+/// in the hellos of the CLI and the MCP front-end so a daemon can tell this installation's
+/// calls apart from others'. `None` when the file cannot be read or created: the hello then
+/// goes without one (recorded).
+pub(crate) fn own_client_id() -> Option<wasit_control::ClientId> {
+    static ID: std::sync::OnceLock<Option<wasit_control::ClientId>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        match wasit_control::client_id::load_or_create(&default_root().join("client_id")) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                emit(WaslEvent::ClientIdUnavailable {
+                    error: ErrorInfo::io(&e),
+                });
+                None
+            }
+        }
+    })
+    .clone()
 }
 
 fn usage(build: &DaemonBuild) -> ExitCode {
@@ -248,12 +276,13 @@ async fn bridge_inner(built: Built, o: Options) -> ExitCode {
     // A short-lived process of the machine: its few records go to the shared file.
     diag::start(Role::Bridge, &built.build, layout.diag());
     diag::panic_point();
+    let host_id = o.helper_host_id(&layout);
     emit(WaslEvent::BridgeStart {
-        host_id: Ident::new(&o.host_id()),
+        host_id: Ident::new(&host_id),
         pid: std::process::id(),
         data: HomePath::new(&layout.data),
     });
-    let hello = serve::client_hello(&built.build, &o.host_id());
+    let hello = serve::client_hello(&built.build, &host_id);
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -425,7 +454,7 @@ async fn stop_command(build: &DaemonBuild, o: Options) -> ExitCode {
     };
     diag::start(Role::Stop, &build.build, layout.diag());
     let began = std::time::Instant::now();
-    let hello = serve::client_hello(&build.build, &o.host_id());
+    let hello = serve::client_hello(&build.build, &o.helper_host_id(&layout));
     let mut sockets = vec![layout.socket()];
     if layout.socket_override.is_none() {
         // A daemon of an earlier build, when this daemon does not serve its alias.

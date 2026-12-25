@@ -74,7 +74,7 @@ fn project(topic: &str, e: &Entry) -> Option<Value> {
 }
 
 impl NodeService {
-    async fn dispatch(&self, method: &str, p: Value) -> Result<Value, RpcError> {
+    async fn dispatch(&self, ctx: &CallContext, method: &str, p: Value) -> Result<Value, RpcError> {
         let n = &self.node;
         match method {
             methods::TOPOLOGY_SET => ok(n.set_topology(params::<Topology>(p)?).await?),
@@ -94,7 +94,10 @@ impl NodeService {
             }
             methods::TASK_DECIDE => {
                 let r: DecideRequest = params(p)?;
-                ok(n.decide(&r.id, r.decision, "elicitation").await?)
+                // Who decided, for the audit trail: the caller's installation when its hello
+                // says, else the front-end's elicitation.
+                let by = ctx.client.as_ref().map_or("elicitation", |c| c.as_str());
+                ok(n.decide(&r.id, r.decision, by).await?)
             }
             methods::TASKS_LIST => ok(n.tasks()),
             methods::NODE_DELIVER => ok(n.node_deliver(params::<DeliverRequest>(p)?.task).await?),
@@ -161,9 +164,9 @@ fn record(method: &str, r: &Result<Value, RpcError>, began: Instant) {
 
 #[async_trait]
 impl Service for NodeService {
-    async fn call(&self, _ctx: CallContext, method: &str, p: Value) -> Result<Value, RpcError> {
+    async fn call(&self, ctx: CallContext, method: &str, p: Value) -> Result<Value, RpcError> {
         let began = Instant::now();
-        let r = self.dispatch(method, p).await;
+        let r = self.dispatch(&ctx, method, p).await;
         record(method, &r, began);
         r
     }

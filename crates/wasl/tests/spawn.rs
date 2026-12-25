@@ -292,20 +292,6 @@ fn spawn_call(d: &Daemon, from: &AgentId, rid: &str, spec: SpawnSpec) -> Value {
     })
 }
 
-async fn spawn_gate(d: &Daemon, on: &AgentId, rid: &str) -> GateRequest {
-    let want = spawn_request_id(rid);
-    let s = d
-        .wait_snapshot(&sid(on), "spawn gate", |s| {
-            s.pending_gates.iter().any(|g| g.gate.request_id() == want)
-        })
-        .await;
-    s.pending_gates
-        .into_iter()
-        .find(|g| g.gate.request_id() == want)
-        .unwrap()
-        .gate
-}
-
 struct Setup {
     _s: Scratch,
     a: Daemon,
@@ -390,7 +376,7 @@ async fn spawn_on_another_host_with_always_allow_then_delegate_and_dismiss() {
             )
             .await
     });
-    let gate = spawn_gate(&x.a, &x.orch, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r1").await;
     match &gate {
         GateRequest::Spawn { spawn, choices, .. } => {
             assert_eq!(spawn.from, "orchestrator");
@@ -488,7 +474,7 @@ async fn deny_allow_once_and_limits() {
             )
             .await
     });
-    let gate = spawn_gate(&x.a, &x.orch, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r1").await;
     x.a.answer(
         &x.orch,
         gate.request_id(),
@@ -529,7 +515,7 @@ async fn deny_allow_once_and_limits() {
             )
             .await
     });
-    let gate = spawn_gate(&x.a, &x.orch, "r2").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r2").await;
     x.a.answer(
         &x.orch,
         gate.request_id(),
@@ -587,13 +573,13 @@ async fn restart_while_asking_does_not_spawn_twice() {
             )
             .await
     });
-    let gate = spawn_gate(&x.a, &x.orch, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r1").await;
     x.a.restart().await;
     // The first call lost its daemon.
     assert!(within("first call ends", first).await.unwrap().is_err());
     x.hub.connected(&[&x.a, &x.b]).await;
     // The gate survived the restart.
-    let again = spawn_gate(&x.a, &x.orch, "r1").await;
+    let again = wait_spawn_gate(&x.a, &x.orch, "r1").await;
     assert_eq!(again.request_id(), gate.request_id());
     let a2 = x.a.client.clone();
     let retry = tokio::spawn(async move {
@@ -675,7 +661,7 @@ async fn spawn_gate_is_withdrawn_when_the_asking_turn_is_interrupted() {
     let busy = x.a.session(&busy_until_interrupted()).await;
     x.a.start_turn(&busy).await;
     let call = pending_spawn(&x.a, &busy, "r1", spec("w", None, None));
-    let gate = spawn_gate(&x.a, &busy, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &busy, "r1").await;
     x.a.interrupt(&busy).await;
     let e = refused("withdrawn", call).await;
     assert_eq!(e.code, codes::SPAWN_WITHDRAWN, "{e:?}");
@@ -798,7 +784,7 @@ async fn spawn_approval_outlives_deadline() {
     let mut soon = spec("w1", None, None);
     soon.deadline_secs = Some(1);
     let call = pending_spawn(&x.a, &x.orch, "r1", soon);
-    let gate = spawn_gate(&x.a, &x.orch, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r1").await;
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     assert!(!call.is_finished(), "spawn call finished before approval");
     x.a.answer(
@@ -826,7 +812,7 @@ async fn spawn_gate_is_withdrawn_when_the_asking_turn_ends() {
     let asker = x.a.session(&slow_worker("done", 5000)).await;
     x.a.start_turn(&asker).await;
     let call = pending_spawn(&x.a, &asker, "r1", spec("w", None, None));
-    let gate = spawn_gate(&x.a, &asker, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &asker, "r1").await;
     let e = refused("withdrawn", call).await;
     assert_eq!(e.code, codes::SPAWN_WITHDRAWN, "{e:?}");
     assert!(e.message.contains("ended"), "{}", e.message);
@@ -853,7 +839,7 @@ async fn spawn_request_ends_with_its_asking_session() {
     let x = setup(8).await;
     let stopped = x.a.session(&Scenario::builder().build()).await;
     let call = pending_spawn(&x.a, &stopped, "r1", spec("w", None, None));
-    let gate = spawn_gate(&x.a, &stopped, "r1").await;
+    let gate = wait_spawn_gate(&x.a, &stopped, "r1").await;
     x.a.client.stop(&sid(&stopped)).await.unwrap();
     let e = refused("session ended", call).await;
     assert_eq!(e.code, codes::SPAWN_WITHDRAWN, "{e:?}");
@@ -869,7 +855,7 @@ async fn spawn_request_ends_with_its_asking_session() {
     // end or the session vanish, whichever it reads first, and both are true.
     let doomed = x.a.session(&Scenario::builder().build()).await;
     let call = pending_spawn(&x.a, &doomed, "r2", spec("w", None, None));
-    spawn_gate(&x.a, &doomed, "r2").await;
+    wait_spawn_gate(&x.a, &doomed, "r2").await;
     x.a.client.delete(&sid(&doomed)).await.unwrap();
     let e = refused("session deleted", call).await;
     assert_eq!(e.code, codes::SPAWN_WITHDRAWN, "{e:?}");
@@ -929,7 +915,7 @@ async fn supervisor_refusal_and_launch_failure_are_recorded_with_their_codes() {
     assert_eq!(again.code, codes::SPAWN_REFUSED);
 
     let call = pending_spawn(&x.a, &x.orch, "r2", spec("boom", None, None));
-    let gate = spawn_gate(&x.a, &x.orch, "r2").await;
+    let gate = wait_spawn_gate(&x.a, &x.orch, "r2").await;
     x.a.answer(
         &x.orch,
         gate.request_id(),

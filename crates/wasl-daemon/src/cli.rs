@@ -8,6 +8,7 @@ use wasit_core::DriverId;
 use wasit_runtime::{RuntimeConfig, ShimLauncher};
 
 use crate::layout::{self, Layout};
+use crate::node_file::{resolve_host_id, HostIdentity};
 use crate::part::{PartArgs, PartSpec};
 
 /// The core's flags, the parts' values, and the arguments as given.
@@ -17,6 +18,9 @@ pub(crate) struct Options {
     pub run_dir: Option<PathBuf>,
     pub socket: Option<PathBuf>,
     pub host_id: Option<String>,
+    /// `--adopt-host-id`: the host id of the daemon this one replaces (seeds `node.json` on a
+    /// first start; a stored id still wins).
+    pub adopt_host_id: Option<String>,
     pub driver_bin: Vec<(String, String)>,
     pub driver_env: Vec<(String, String, String)>,
     pub handshake_timeout: Option<Duration>,
@@ -61,6 +65,7 @@ impl Options {
                 "--run-dir" => o.run_dir = Some(PathBuf::from(val()?)),
                 "--socket" => o.socket = Some(PathBuf::from(val()?)),
                 "--host-id" => o.host_id = Some(val()?),
+                "--adopt-host-id" => o.adopt_host_id = Some(val()?),
                 "--no-start" if bridge => o.no_start = true,
                 "--driver-bin" => {
                     let v = val()?;
@@ -105,11 +110,17 @@ impl Options {
             .map_err(|e| format!("cannot prepare the runtime directory: {e}"))
     }
 
-    /// `--host-id`, else this machine's host name.
-    pub(crate) fn host_id(&self) -> String {
-        self.host_id
-            .clone()
-            .unwrap_or_else(wasit_runtime::machine::host_name)
+    /// This node's host id for `layout` under these options (see [`resolve_host_id`]).
+    pub(crate) fn host_identity(&self, layout: &Layout) -> Result<HostIdentity, String> {
+        resolve_host_id(layout, self.adopt_host_id.clone(), self.host_id.clone())
+    }
+
+    /// The host id a helper (`bridge`, `stop`, `identity`) announces: what a daemon started
+    /// with these options would serve under — the stored id, else the flags', else the host
+    /// name — read only. Unreadable or invalid input falls back to the stored id or host name.
+    pub(crate) fn helper_host_id(&self, layout: &Layout) -> String {
+        self.host_identity(layout)
+            .map_or_else(|_| crate::node_file::helper_host_id(layout), |i| i.host_id)
     }
 
     /// The session runtime's configuration for `layout` under these options.

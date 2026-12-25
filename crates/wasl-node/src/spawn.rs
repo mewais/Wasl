@@ -1,7 +1,7 @@
 //! Agents spawning workers on demand (see [`wasl_proto::spawn`]).
 //!
-//! The node never launches anything: it asks its [`SpawnAuthority`] (the supervisor) to plan
-//! and to launch. Between the two it raises the spawn gate on the calling session and waits for
+//! The node asks a [`SpawnAuthority`] to plan and to launch: for a workstream with launch
+//! settings its own (see [`crate::launch`]), else the configured one (the supervisor). Between the two it raises the spawn gate on the calling session and waits for
 //! the human, like a handoff. Every step is journaled under the request id, so a retried
 //! `wasl.spawn` (same id) waits for the same request, and after a restart an asking request
 //! keeps watching its gate and an approved one is launched (the authority's launch is
@@ -18,16 +18,19 @@ use wasit_control::{codes as ctl_codes, RequestOpts, RpcError, Uplink};
 use wasit_core::GateReason;
 use wasit_diag::{Ident, Ms};
 use wasit_runtime::wire::SessionId;
+use wasit_runtime::Discovery;
 use wasl_proto::diag::{emit, JournalSite, WaslEvent};
 use wasl_proto::{
-    codes, methods, spawn_gate, spawn_request_id, Ack, DelegateRequest, DismissAsk, DismissReply,
-    DismissRequest, End, EndCode, SpawnApproval, SpawnAsk, SpawnCancel, SpawnDecision, SpawnLaunch,
-    SpawnLaunched, SpawnPlan, SpawnReply, SpawnRequest, Spawnable, SpawnableAsk, TaskMode,
+    codes, methods, spawn_gate, spawn_request_id, Ack, AgentId, DelegateRequest, DismissAsk,
+    DismissReply, DismissRequest, End, EndCode, SpawnApproval, SpawnAsk, SpawnCancel,
+    SpawnDecision, SpawnLaunch, SpawnLaunched, SpawnPlan, SpawnReply, SpawnRequest, Spawnable,
+    SpawnableAsk, TaskMode,
 };
 
 use crate::diag::rpc_error;
 use crate::gate::{spawn_binding, spawn_turn_text, Answer};
 use crate::journal::{durable, Rec};
+use crate::launch::{TopologySpawnAuthority, WorkerMcp};
 use crate::node::{err, now_ms, Node};
 use crate::state::{GateInfo, SpawnPersist, SpawnPhase, SpawnRec};
 
@@ -193,6 +196,18 @@ impl Node {
             .unwrap_or_else(|e| e.into_inner()) = Some(authority);
     }
 
+    /// Let workstreams with launch settings spawn on this node: their requests go to the
+    /// node's own [`TopologySpawnAuthority`], which launches workers through `sessions`
+    /// (their Wasl MCP entry built by `mcp`) and lists `discovery`'s drivers.
+    pub fn enable_local_launch(&self, discovery: Discovery, mcp: WorkerMcp) {
+        let a = TopologySpawnAuthority::new(self, self.inner.sessions.clone(), discovery, mcp);
+        *self
+            .inner
+            .builtin
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(a));
+    }
+
     pub(crate) fn spawn_authority(&self) -> Option<Arc<dyn SpawnAuthority>> {
         self.inner
             .spawner
@@ -201,14 +216,37 @@ impl Node {
             .clone()
     }
 
-    fn authority(&self) -> Result<Arc<dyn SpawnAuthority>, RpcError> {
-        self.spawn_authority()
+    /// Who decides about `parent`'s spawns: this node's own authority when `parent`'s
+    /// workstream has launch settings (and local launch is enabled), else the configured one
+    /// (the supervisor).
+    pub(crate) fn authority_for(&self, parent: &AgentId) -> Option<Arc<dyn SpawnAuthority>> {
+        let has_launch = {
+            let st = self.lock();
+            st.workstream_of(parent)
+                .and_then(|ws| st.topo.get(&ws))
+                .is_some_and(|t| t.launch.is_some())
+        };
+        let builtin = has_launch
+            .then(|| {
+                self.inner
+                    .builtin
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
+            .flatten();
+        builtin.or_else(|| self.spawn_authority())
+    }
+
+    fn authority(&self, parent: &AgentId) -> Result<Arc<dyn SpawnAuthority>, RpcError> {
+        self.authority_for(parent)
             .ok_or_else(|| unavailable(NO_SUPERVISOR))
     }
 
     /// `wasl.supervisor.*` served by this node's own authority.
     pub(crate) fn serving_authority(&self) -> Result<Arc<dyn SpawnAuthority>, RpcError> {
-        self.authority()
+        self.spawn_authority()
+            .ok_or_else(|| unavailable(NO_SUPERVISOR))
     }
 
     /// `wasl.spawn`: plan, ask the human (unless the policy allows), launch, delegate the first
@@ -236,7 +274,7 @@ impl Node {
                 return Err(self.refuse_spawn(&req, &me, end, why).await);
             }
         };
-        let auth = self.authority()?;
+        let auth = self.authority(&me)?;
         let ask = SpawnAsk {
             request_id: req.request_id.clone(),
             parent: me.clone(),
@@ -858,7 +896,7 @@ impl Node {
                 decision: decision.clone(),
             }
         };
-        let Some(auth) = self.spawn_authority() else {
+        let Some(auth) = self.authority_for(&launch.parent) else {
             let end = End::caused_by(EndCode::LaunchFailed, codes::SPAWN_UNAVAILABLE);
             self.fail_spawn(&id, end, NO_SUPERVISOR.into()).await;
             return;
@@ -975,7 +1013,7 @@ impl Node {
     /// `wasl.dismiss`: stop an agent the caller spawned.
     pub async fn dismiss(&self, req: DismissRequest) -> Result<DismissReply, RpcError> {
         self.local_session(&req.from)?;
-        let auth = self.authority()?;
+        let auth = self.authority(&self.me(&req.from))?;
         let peer = req.peer.trim().to_string();
         if peer.is_empty() {
             return Err(RpcError::invalid_params("name the agent to dismiss"));
@@ -996,7 +1034,7 @@ impl Node {
 
     /// What `from` may spawn (for `list_peers`); never fails.
     pub(crate) async fn spawnable_for(&self, from: &wasl_proto::AgentId) -> Spawnable {
-        let Some(auth) = self.spawn_authority() else {
+        let Some(auth) = self.authority_for(from) else {
             return Spawnable::unavailable(NO_SUPERVISOR);
         };
         let ask = SpawnableAsk {

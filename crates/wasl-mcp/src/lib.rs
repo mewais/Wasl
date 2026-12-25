@@ -32,17 +32,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasit_control::{
-    connector, local_endpoint, CallError, ClientOptions, ControlClient, Hello, RequestOpts,
-    Supervised, SupervisedOptions,
+    connector, local_endpoint, CallError, ClientId, ClientOptions, ControlClient, Hello,
+    RequestOpts, Supervised, SupervisedOptions,
 };
 use wasit_core::{McpServerConfig, McpTransport};
 use wasit_diag::Ident;
 use wasl_proto::diag::{emit, foreign, task as task_ident, WaslEvent};
 use wasl_proto::{
-    methods, ApprovalVia, CancelRequest, DecideRequest, DelegateReply, DelegateRequest,
-    DismissReply, DismissRequest, HandoffDecision, MessageRequest, PeerList, PeersRequest,
-    SpawnCancel, SpawnReply, SpawnRequest, SpawnSpec, Spawnable, TaskBrief, TaskId, TaskMode,
-    TaskState, TaskStates, WaitRequest,
+    methods, ApprovalVia, CancelRequest, DecideReply, DecideRequest, DelegateReply,
+    DelegateRequest, DismissReply, DismissRequest, HandoffDecision, MessageRequest, PeerList,
+    PeersRequest, SpawnCancel, SpawnReply, SpawnRequest, SpawnSpec, Spawnable, TaskBrief, TaskId,
+    TaskMode, TaskState, TaskStates, WaitRequest,
 };
 
 /// Name of the MCP server as agents see it (tools appear as `mcp__wasl__…` in claude).
@@ -63,6 +63,9 @@ pub struct McpArgs {
     /// The daemon's socket path (on Windows the path its named pipe is derived from).
     pub socket: PathBuf,
     pub session: String,
+    /// This installation's client id, carried in the hello (not a flag: the binary that runs
+    /// the front-end knows where it is kept).
+    pub client: Option<ClientId>,
 }
 
 impl McpArgs {
@@ -82,6 +85,7 @@ impl McpArgs {
         Ok(McpArgs {
             socket: socket.ok_or("--socket <path> (or WASL_SOCKET) is required")?,
             session: session.ok_or("--session <id> (or WASL_SESSION) is required")?,
+            client: None,
         })
     }
 }
@@ -291,8 +295,11 @@ impl WaslMcp {
     pub fn new(args: &McpArgs) -> Self {
         let endpoint = local_endpoint(&args.socket);
         // The daemon admits only clients that speak its daemon protocol (`CLIENT_FEATURE`).
-        let hello = Hello::new(BUILD, "wasl-mcp", "wasl-mcp")
+        let mut hello = Hello::new(BUILD, "wasl-mcp", "wasl-mcp")
             .with_features([wasl_proto::daemon::CLIENT_FEATURE]);
+        if let Some(c) = &args.client {
+            hello = hello.with_client(c.clone());
+        }
         let link = Supervised::spawn(
             connector(move || {
                 let endpoint = endpoint.clone();
@@ -389,10 +396,11 @@ impl WaslMcp {
                 decision,
             };
             match self
-                .call::<TaskBrief>(methods::TASK_DECIDE, json!(req), DEADLINE, false)
+                .call::<DecideReply>(methods::TASK_DECIDE, json!(req), DEADLINE, false)
                 .await
             {
-                Ok(b) => *t = b,
+                // Decided elsewhere first: the task as it stands either way.
+                Ok(r) => *t = r.brief,
                 // `e` is the daemon's message (it can quote a task state or what a supervisor
                 // wrote): only its size and fingerprint are recorded.
                 Err(e) => emit(WaslEvent::McpDecisionReportFailed {
@@ -852,10 +860,11 @@ pub async fn serve(args: McpArgs) -> Result<(), String> {
         .map_err(|e| format!("MCP server ended with an error: {e}"))
 }
 
-/// The `mcp` subcommand: parse `args` and serve (builds its own runtime).
-pub fn run(args: &[String]) -> std::process::ExitCode {
+/// The `mcp` subcommand: parse `args` and serve (builds its own runtime); `client` is this
+/// installation's client id for the hello.
+pub fn run(args: &[String], client: Option<ClientId>) -> std::process::ExitCode {
     let parsed = match McpArgs::parse(args) {
-        Ok(a) => a,
+        Ok(a) => McpArgs { client, ..a },
         Err(e) => {
             eprintln!("wasl mcp: {e}");
             return std::process::ExitCode::from(2);

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use wasit_core::Usage;
 use wasl_proto::{
-    AgentId, CancelRemoteRequest, EdgePolicy, End, EndCode, PeerCard, SpawnDecision, SpawnEnded,
-    SpawnLaunched, SpawnPlan, SpawnReply, SpawnSpec, Task, TaskBrief, TaskId, TaskState, TaskView,
-    Topology,
+    AgentId, CancelRemoteRequest, Edge, EdgePolicy, End, EndCode, NodeMember, PeerCard,
+    SpawnDecision, SpawnEnded, SpawnLaunched, SpawnPlan, SpawnReply, SpawnSpec, Task, TaskBrief,
+    TaskId, TaskState, TaskView, Topology,
 };
 
 /// A handoff gate raised on the sending session.
@@ -340,6 +340,9 @@ pub struct State {
     pub retry: HashMap<Work, (tokio::time::Instant, u32)>,
     /// Spawn requests by request id.
     pub spawns: HashMap<String, SpawnRec>,
+    /// Agents this node launched, per workstream, by agent id (see [`wasl_proto::launch`]).
+    /// Kept apart from `topo`, which holds the topology as pushed.
+    pub members: BTreeMap<String, BTreeMap<String, NodeMember>>,
 }
 
 impl State {
@@ -348,12 +351,73 @@ impl State {
         self.rev
     }
 
-    /// The card of `agent` in any workstream.
+    /// The node members of workstream `ws`.
+    pub fn members_of(&self, ws: &str) -> impl Iterator<Item = &NodeMember> {
+        self.members.get(ws).into_iter().flat_map(|m| m.values())
+    }
+
+    /// The effective graph of workstream `ws`: the pushed topology plus each node member's card
+    /// and its `spawned_by → agent` edge, with the members themselves.
+    pub fn effective(&self, ws: &str) -> Option<Topology> {
+        let mut t = self.topo.get(ws)?.clone();
+        for m in self.members_of(ws) {
+            if !t.peers.iter().any(|p| p.agent == m.card.agent) {
+                t.peers.push(m.card.clone());
+            }
+            if !t
+                .edges
+                .iter()
+                .any(|e| e.from == m.spawned_by && e.to == m.card.agent)
+            {
+                t.edges.push(Edge {
+                    from: m.spawned_by.clone(),
+                    to: m.card.agent.clone(),
+                    policy: m.edge_policy,
+                });
+            }
+            t.node_members.insert(m.card.agent.to_string(), m.clone());
+        }
+        Some(t)
+    }
+
+    /// Every workstream's effective graph.
+    pub fn effective_all(&self) -> Vec<Topology> {
+        self.topo
+            .keys()
+            .filter_map(|ws| self.effective(ws))
+            .collect()
+    }
+
+    /// The card of `agent` in any workstream (declared peers first, then node members).
     pub fn card(&self, agent: &AgentId) -> Option<&PeerCard> {
         self.topo
             .values()
             .flat_map(|t| t.peers.iter())
+            .chain(
+                self.members
+                    .values()
+                    .flat_map(|m| m.values().map(|m| &m.card)),
+            )
             .find(|p| p.agent == *agent)
+    }
+
+    /// The workstream `agent` belongs to (as a declared peer or a node member).
+    pub fn workstream_of(&self, agent: &AgentId) -> Option<String> {
+        self.topo
+            .values()
+            .find(|t| t.peers.iter().any(|p| p.agent == *agent))
+            .map(|t| t.workstream.clone())
+            .or_else(|| {
+                self.members
+                    .iter()
+                    .find(|(_, m)| m.values().any(|m| m.card.agent == *agent))
+                    .map(|(ws, _)| ws.clone())
+            })
+    }
+
+    /// The node member `agent` of `ws`.
+    pub fn member(&self, ws: &str, agent: &AgentId) -> Option<&NodeMember> {
+        self.members.get(ws)?.get(&agent.to_string())
     }
 
     pub fn name_of(&self, agent: &AgentId) -> String {
@@ -363,7 +427,7 @@ impl State {
     /// Outgoing edges of `from`: (workstream, to, policy).
     pub fn edges_from(&self, from: &AgentId) -> Vec<(String, AgentId, EdgePolicy)> {
         let mut v = Vec::new();
-        for t in self.topo.values() {
+        for t in self.topo.keys().filter_map(|ws| self.effective(ws)) {
             for e in t.edges.iter().filter(|e| e.from == *from) {
                 if !v.iter().any(|(_, to, _)| *to == e.to) {
                     v.push((t.workstream.clone(), e.to.clone(), e.policy));

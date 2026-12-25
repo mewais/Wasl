@@ -128,6 +128,8 @@ fn described(
             .collect(),
         limits: Limits::default(),
         paused: false,
+        launch: None,
+        node_members: Default::default(),
     }
 }
 

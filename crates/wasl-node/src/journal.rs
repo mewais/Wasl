@@ -23,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use wasit_diag::{Code, ErrorInfo, HomePath, Ident};
 use wasl_proto::diag::{count, emit, foreign, task, WaslEvent};
-use wasl_proto::{EdgeEvent, TaskId, Topology};
+use wasl_proto::{EdgeEvent, NodeMember, TaskId, Topology};
 
 use crate::state::{InPersist, OutPersist, SpawnPersist};
 
@@ -41,9 +41,21 @@ pub enum Rec {
     Out(Box<OutPersist>),
     In(Box<InPersist>),
     Topology(Box<Topology>),
-    TopologyRemoved { workstream: String },
+    TopologyRemoved {
+        workstream: String,
+    },
     Edge(Box<EdgeEvent>),
     Spawn(Box<SpawnPersist>),
+    /// An agent this node launched into a workstream (see [`wasl_proto::launch`]).
+    NodeMember {
+        workstream: String,
+        member: Box<NodeMember>,
+    },
+    /// A node member left the graph: promoted to a declared peer, or its workstream removed.
+    NodeMemberDropped {
+        workstream: String,
+        agent: String,
+    },
 }
 
 /// What a record replaces.
@@ -55,6 +67,8 @@ pub enum Key {
     /// Edge events are history, not state: each is its own key.
     Edge(u64),
     Spawn(String),
+    /// A node member: (workstream, agent id).
+    Member(String, String),
 }
 
 impl Rec {
@@ -68,6 +82,11 @@ impl Rec {
             Rec::TopologyRemoved { .. } => (Code::st("topology_removed"), None),
             Rec::Edge(_) => (Code::st("edge"), None),
             Rec::Spawn(s) => (Code::st("spawn"), Some(Ident::new(&s.request_id))),
+            Rec::NodeMember { member, .. } => (
+                Code::st("node_member"),
+                Some(Ident::new(&member.request_id)),
+            ),
+            Rec::NodeMemberDropped { .. } => (Code::st("node_member_dropped"), None),
         }
     }
 
@@ -79,6 +98,12 @@ impl Rec {
             Rec::TopologyRemoved { workstream } => Key::Topology(workstream.clone()),
             Rec::Edge(_) => Key::Edge(seq),
             Rec::Spawn(s) => Key::Spawn(s.request_id.clone()),
+            Rec::NodeMember { workstream, member } => {
+                Key::Member(workstream.clone(), member.card.agent.to_string())
+            }
+            Rec::NodeMemberDropped { workstream, agent } => {
+                Key::Member(workstream.clone(), agent.clone())
+            }
         }
     }
 }

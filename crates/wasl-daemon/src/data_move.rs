@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+use wasit_runtime::wire::SessionId;
 use wasit_shim::ShimState;
 use wasl_proto::diag::{emit, WaslEvent};
 
@@ -91,7 +92,8 @@ async fn rename_into(from: &Path, to: &Path) -> std::io::Result<()> {
     tokio::fs::rename(from, to).await
 }
 
-/// Whether any session of the legacy data directory has a running shim. The lock is looked for
+/// Whether any session of the legacy data directory has a running shim (entries that are not
+/// session directories are skipped). The lock is looked for
 /// in the legacy runtime directory and, for shims of the flat layout's builds, in the session
 /// directory itself. A probe that cannot tell counts as live: staying costs one more run on the
 /// legacy directories, moving under a live shim would cut it off its journal.
@@ -108,6 +110,17 @@ async fn any_live_shim(legacy: &Legacy) -> bool {
             Ok(None) => return false,
             Err(_) => return true,
         };
+        // Only session directories have shims: the runtime keeps files of its own there too
+        // (the deleted sessions' ids, `.deleted`), which a probe cannot read as a session.
+        let is_session = entry
+            .file_name()
+            .to_str()
+            .and_then(SessionId::parse)
+            .is_some()
+            && entry.file_type().await.is_ok_and(|t| t.is_dir());
+        if !is_session {
+            continue;
+        }
         let dir = entry.path();
         let run: PathBuf = legacy.run.join("sessions").join(entry.file_name());
         for state in [

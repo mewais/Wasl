@@ -22,7 +22,7 @@
 //! gone) is resolved by this node, as before.
 
 use wasit_core::{AgentEvent, Command, GateDecision, GateReason, TurnBinding};
-use wasit_runtime::wire::{SessionEventKind, SessionId};
+use wasit_runtime::wire::{CommandStatus, SessionEventKind, SessionId};
 use wasit_runtime::StreamEnd;
 use wasl_proto::diag::{emit, task, WaslEvent, Watcher};
 use wasl_proto::{codes, HandoffDecision, TaskId, TaskState};
@@ -114,18 +114,24 @@ impl Node {
                 };
                 from = Some(ev.cursor);
                 match &ev.kind {
+                    // Only an answer the session delivered is the decision: one it refused
+                    // (the gate was already answered, or the answer was rejected) is a record
+                    // of an attempt, and the gate still waits (or was settled by the answer
+                    // seen first).
                     SessionEventKind::Input {
                         command:
                             Command::AnswerGate {
                                 request_id,
                                 decision,
                             },
+                        status: CommandStatus::Sent,
                         ..
                     } if *request_id == gate.request_id => {
                         return Answer::Decided(decision.clone());
                     }
                     SessionEventKind::Input {
                         command: Command::AnswerQuestion { request_id, .. },
+                        status: CommandStatus::Sent,
                         ..
                     } if *request_id == gate.request_id => return Answer::AsQuestion,
                     SessionEventKind::Agent {

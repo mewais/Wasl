@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{fake, wasl_bin, within, Scratch, BOUND};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
@@ -16,6 +17,8 @@ use wasit_control::command::{CommandSpec, CommandTransport};
 use wasit_control::{local_endpoint, CallError, ClientOptions, ConnectError, Hello, RequestOpts};
 use wasit_runtime::wire::{CreateSession, SessionEventKind};
 use wasit_runtime::RuntimeClient;
+use wasl_daemon::layout::{Layout, NODE_HOSTNAME_ENV};
+use wasl_daemon::{resolve_host_id, HostIdSource};
 use wasl_proto::daemon::{DaemonInfo, CLIENT_FEATURE, INFO, SHUTDOWN};
 
 struct Harness {
@@ -96,6 +99,83 @@ async fn spawn_daemon(h: &Harness, host: &str, extra: &[&str]) -> (Child, Runtim
         .expect("client connected");
 
     (child, client, readiness)
+}
+
+async fn spawn_daemon_with(
+    h: &Harness,
+    host: Option<&str>,
+    extra: &[&str],
+    envs: &[(&str, &str)],
+) -> (Child, RuntimeClient, Value) {
+    let fake_cli = fake();
+    let mut cmd = Command::new(wasl_bin());
+    cmd.arg("serve")
+        .arg("--root")
+        .arg(&h.root)
+        .arg("--run-dir")
+        .arg(&h.run);
+    if let Some(hid) = host {
+        cmd.args(["--host-id", hid]);
+    }
+    cmd.args(["--driver-bin", &format!("claude={}", fake_cli.display())])
+        .args(["--driver-env", "claude=WASIT_FAKE_PERSONA=claude"])
+        .args(extra.iter().map(|s| s.to_string()))
+        .env("WASL_MACHINE_KEY", &h.machine)
+        .env_remove("WASL_LOG");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::fs::File::create(h.run.join("serve.log")).unwrap())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().expect("spawn wasl serve");
+    let mut line = String::new();
+    let stdout = child.stdout.take().expect("serve stdout");
+    within(
+        "serve readiness",
+        tokio::io::BufReader::new(stdout).read_line(&mut line),
+    )
+    .await
+    .expect("read readiness");
+    let readiness: Value = serde_json::from_str(line.trim()).expect("readiness json");
+    assert_eq!(
+        readiness.get("ready"),
+        Some(&Value::Bool(true)),
+        "{readiness:?}"
+    );
+
+    let hello = Hello::new("test-build", "client", "test")
+        .with_features([CLIENT_FEATURE])
+        .with_machine("client-machine");
+    let client = RuntimeClient::connect_endpoint(local_endpoint(&h.socket()), hello)
+        .with_deadlines(Duration::from_secs(30), Duration::from_secs(30));
+    client
+        .link()
+        .wait_connected(BOUND)
+        .await
+        .expect("client connected");
+
+    (child, client, readiness)
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeRecord {
+    host_id: String,
+    hostname: String,
+}
+
+fn read_node_record(h: &Harness) -> NodeRecord {
+    let node_path = h.data_dir().join("node.json");
+    let text = std::fs::read_to_string(&node_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", node_path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+fn diag_contents(h: &Harness) -> String {
+    let path = h.data_dir().join("diag").join("daemon.ndjson");
+    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 async fn stop_child(mut child: Child) {
@@ -210,6 +290,135 @@ async fn pty_start_is_unavailable_without_parts() {
     }
 
     stop_child(child).await;
+}
+
+#[tokio::test]
+async fn host_id_from_hostname_persists_and_ignores_flag_on_restart() {
+    let h = Harness::new();
+    let hostname = "node-hostname-core";
+    let (child, client, _) =
+        spawn_daemon_with(&h, None, &[], &[(NODE_HOSTNAME_ENV, hostname)]).await;
+
+    let node = read_node_record(&h);
+    assert_eq!(node.host_id, hostname);
+    assert_eq!(node.hostname, hostname);
+
+    let info: DaemonInfo = client
+        .link()
+        .request(
+            INFO,
+            Value::Null,
+            RequestOpts::new(Duration::from_secs(20)),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("daemon.info");
+    assert_eq!(info.host_id, hostname);
+
+    stop_child(child).await;
+
+    let diag_before = diag_contents(&h);
+    let (child2, client2, _) = spawn_daemon_with(
+        &h,
+        Some("flagged-host"),
+        &[],
+        &[(NODE_HOSTNAME_ENV, hostname)],
+    )
+    .await;
+
+    let node2 = read_node_record(&h);
+    assert_eq!(node2.host_id, hostname, "stored host id must win");
+    assert_eq!(node2.hostname, hostname);
+    let info2: DaemonInfo = client2
+        .link()
+        .request(
+            INFO,
+            Value::Null,
+            RequestOpts::new(Duration::from_secs(20)),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("daemon.info after restart");
+    assert_eq!(info2.host_id, hostname);
+    let diag_after = diag_contents(&h);
+    assert!(
+        diag_after.contains("wasl.daemon.host_id_flag_ignored"),
+        "flag mismatch must be recorded: {diag_after}"
+    );
+    assert!(diag_after.len() >= diag_before.len());
+
+    stop_child(child2).await;
+}
+
+#[tokio::test]
+async fn adopt_flag_seeds_host_identity() {
+    let h = Harness::new();
+    let hostname = "node-hostname-adopt";
+    let adopt = "adopted-host-id";
+    let (child, client, _) = spawn_daemon_with(
+        &h,
+        Some("flag-host"),
+        &["--adopt-host-id", adopt],
+        &[(NODE_HOSTNAME_ENV, hostname)],
+    )
+    .await;
+
+    let node = read_node_record(&h);
+    assert_eq!(node.host_id, adopt);
+    assert_eq!(node.hostname, hostname);
+    let info: DaemonInfo = client
+        .link()
+        .request(
+            INFO,
+            Value::Null,
+            RequestOpts::new(Duration::from_secs(20)),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("daemon.info after adopt");
+    assert_eq!(info.host_id, adopt);
+
+    stop_child(child).await;
+}
+
+#[test]
+fn resolve_host_id_prefers_stored_then_adopt_then_flag_then_hostname() {
+    let root = std::env::temp_dir().join(format!("wasl-host-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let layout = Layout::resolve_with_machine(&root, Some(root.join("run")), "machine-x".into())
+        .expect("layout");
+    std::fs::create_dir_all(&layout.data).unwrap();
+    std::fs::write(
+        layout.data.join("node.json"),
+        r#"{"host_id":"stored-id","hostname":"stored-host"}"#,
+    )
+    .unwrap();
+
+    let stored = resolve_host_id(&layout, Some("adopt-id".into()), Some("flag-id".into()))
+        .expect("resolve stored");
+    assert_eq!(stored.host_id, "stored-id");
+    assert!(matches!(stored.source, HostIdSource::Stored));
+    assert_eq!(stored.ignored_flag.as_deref(), Some("flag-id"));
+
+    let root2 = root.join("second");
+    let _ = std::fs::remove_dir_all(&root2);
+    let layout2 = Layout::resolve_with_machine(&root2, Some(root2.join("run")), "machine-y".into())
+        .expect("layout2");
+    std::fs::create_dir_all(&layout2.data).unwrap();
+    let adopted = resolve_host_id(&layout2, Some("adopt-win".into()), Some("flagged".into()))
+        .expect("resolve adopt");
+    assert_eq!(adopted.host_id, "adopt-win");
+    assert!(matches!(adopted.source, HostIdSource::Adopted));
+
+    let flag_only =
+        resolve_host_id(&layout2, None, Some("flag-only".into())).expect("resolve flag");
+    assert_eq!(flag_only.host_id, "flag-only");
+    assert!(matches!(flag_only.source, HostIdSource::Flag));
+
+    let hostname_only = resolve_host_id(&layout2, None, None).expect("resolve hostname");
+    assert!(matches!(hostname_only.source, HostIdSource::Hostname));
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

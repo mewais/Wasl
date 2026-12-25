@@ -89,6 +89,14 @@ wasit_diag::diag_events! {
         /// `wasl serve` holds its single-instance lock and its diagnostics are installed.
         #[diag(ev = "wasl.daemon.start")]
         DaemonStart { host: Ident, data: HomePath, socket: HomePath },
+        /// `--host-id` differs from the host id this node stored on its first start
+        /// (`node.json`): the stored one stays, the flag is ignored.
+        #[diag(ev = "wasl.daemon.host_id_flag_ignored", lvl = warn)]
+        DaemonHostIdFlagIgnored { stored: Ident, flag: Ident },
+        /// This installation's client id file cannot be read or created: hellos go without
+        /// a client id.
+        #[diag(ev = "wasl.client_id_unavailable", lvl = warn)]
+        ClientIdUnavailable { error: ErrorInfo },
         /// The sessions under the data directory were adopted.
         #[diag(ev = "wasl.daemon.adopted")]
         DaemonAdopted { running: u32, finished: u32, errors: u32 },

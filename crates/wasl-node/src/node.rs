@@ -14,11 +14,11 @@ use wasit_runtime::SessionManager;
 use wasl_audit::{AuditEntry, AuditKind, AuditLog};
 use wasl_proto::diag::{count, emit, foreign, JournalSite, PeerStatusFailure, WaslEvent};
 use wasl_proto::{
-    codes, handoff_request_id, AgentId, ApprovalVia, CancelRemoteRequest, DelegateError,
-    DelegateOutcome, DelegateReply, DelegateRequest, EdgeChangeCause, EdgeEvent, EdgePolicy, End,
-    EndCode, HandoffDecision, MessageRequest, PeerCard, PeerList, PeerStatus, PeerView, Task,
-    TaskBrief, TaskId, TaskList, TaskMode, TaskState, TaskStates, Topology, TopologyApplied,
-    TopologyList,
+    codes, handoff_request_id, AgentId, ApprovalVia, CancelRemoteRequest, DecideReply,
+    DelegateError, DelegateOutcome, DelegateReply, DelegateRequest, EdgeChangeCause, EdgeEvent,
+    EdgePolicy, End, EndCode, HandoffDecision, MessageRequest, NodeMember, PeerCard, PeerList,
+    PeerStatus, PeerView, Task, TaskBrief, TaskId, TaskList, TaskMode, TaskState, TaskStates,
+    Topology, TopologyApplied, TopologyList,
 };
 
 use crate::diag::{command_error, session, transport_error};
@@ -83,6 +83,11 @@ pub(crate) struct Inner {
     pub transport: RwLock<Option<Arc<dyn PeerTransport>>>,
     pub supervisor: RwLock<Option<SupervisorProbe>>,
     pub spawner: RwLock<Option<Arc<dyn crate::spawn::SpawnAuthority>>>,
+    /// This node's own authority for workstreams with launch settings (see
+    /// [`Node::enable_local_launch`]).
+    pub builtin: RwLock<Option<Arc<dyn crate::spawn::SpawnAuthority>>>,
+    /// Held while a handoff decision is applied (see [`Node::decide`]).
+    pub decisions: tokio::sync::Mutex<()>,
     /// Wakes the outbox pump.
     pub kick: Notify,
     /// Wakes the deadline timer.
@@ -149,6 +154,17 @@ impl Node {
                     st.topo.remove(&workstream);
                 }
                 Rec::Edge(_) => {}
+                Rec::NodeMember { workstream, member } => {
+                    st.members
+                        .entry(workstream)
+                        .or_default()
+                        .insert(member.card.agent.to_string(), *member);
+                }
+                Rec::NodeMemberDropped { workstream, agent } => {
+                    if let Some(m) = st.members.get_mut(&workstream) {
+                        m.remove(&agent);
+                    }
+                }
                 Rec::Spawn(sp) => {
                     let sp = *sp;
                     st.spawns.insert(
@@ -217,6 +233,8 @@ impl Node {
                 transport: RwLock::new(None),
                 supervisor: RwLock::new(None),
                 spawner: RwLock::new(None),
+                builtin: RwLock::new(None),
+                decisions: tokio::sync::Mutex::new(()),
                 kick: Notify::new(),
                 deadlines: Notify::new(),
                 transport_gen: watch::channel(0).0,
@@ -426,20 +444,38 @@ impl Node {
                     });
                 }
             }
-            let rev = st.next_rev();
             let ws = t.workstream.clone();
-            let rec = if t.peers.is_empty() && t.edges.is_empty() {
+            let removed = t.peers.is_empty() && t.edges.is_empty();
+            // Node members are this node's: a pushed list means nothing. A member leaves when
+            // the pushed peers name it (it is a declared peer now) or the workstream goes.
+            let mut pushed = t.clone();
+            pushed.node_members.clear();
+            let dropped: Vec<String> = st
+                .members_of(&ws)
+                .filter(|m| removed || pushed.peers.iter().any(|p| p.agent == m.card.agent))
+                .map(|m| m.card.agent.to_string())
+                .collect();
+            let mut acks = Vec::new();
+            for agent in dropped {
+                acks.push(self.drop_member(&mut st, &ws, &agent));
+            }
+            let rev = st.next_rev();
+            let rec = if removed {
                 st.topo.remove(&ws);
+                st.members.remove(&ws);
                 Rec::TopologyRemoved {
                     workstream: ws.clone(),
                 }
             } else {
-                st.topo.insert(ws.clone(), t.clone());
-                Rec::Topology(Box::new(t.clone()))
+                st.topo.insert(ws.clone(), pushed.clone());
+                Rec::Topology(Box::new(pushed))
             };
-            self.inner.journal.submit(rev, now_ms(), rec)
+            acks.push(self.inner.journal.submit(rev, now_ms(), rec));
+            acks
         };
-        durable(ack).await.map_err(journal_err)?;
+        for a in ack {
+            durable(a).await.map_err(journal_err)?;
+        }
         Ok(TopologyApplied {
             workstream: t.workstream,
             version: t.version,
@@ -447,11 +483,44 @@ impl Node {
         })
     }
 
-    /// `wasl.topology.get`.
+    /// `wasl.topology.get`: every workstream's effective graph, with its node members.
     pub fn topologies(&self) -> TopologyList {
         TopologyList {
-            workstreams: self.lock().topo.values().cloned().collect(),
+            workstreams: self.lock().effective_all(),
         }
+    }
+
+    /// Journal node member `agent` of `ws` as dropped and forget it (call under the lock).
+    fn drop_member(&self, st: &mut State, ws: &str, agent: &str) -> Ack {
+        if let Some(m) = st.members.get_mut(ws) {
+            m.remove(agent);
+        }
+        let rev = st.next_rev();
+        self.inner.journal.submit(
+            rev,
+            now_ms(),
+            Rec::NodeMemberDropped {
+                workstream: ws.to_string(),
+                agent: agent.to_string(),
+            },
+        )
+    }
+
+    /// Record node member `m` of `ws` (call under the lock); returns the journal's ack.
+    pub(crate) fn put_member(&self, st: &mut State, ws: &str, m: NodeMember) -> Ack {
+        st.members
+            .entry(ws.to_string())
+            .or_default()
+            .insert(m.card.agent.to_string(), m.clone());
+        let rev = st.next_rev();
+        self.inner.journal.submit(
+            rev,
+            now_ms(),
+            Rec::NodeMember {
+                workstream: ws.to_string(),
+                member: Box::new(m),
+            },
+        )
     }
 
     // ── peers ───────────────────────────────────────────────────────────────
@@ -1067,18 +1136,31 @@ impl Node {
 
     /// Apply a handoff decision (from the gate, an elicitation, or a supervisor).
     ///
+    /// Idempotent: the first decision of a task wins; a task no longer awaiting approval (its
+    /// decision came first, or it was cancelled or expired) is answered with its current state
+    /// and `already_answered`, and nothing is recorded. Decisions are taken one at a time, so
+    /// two racing answers never both reach the audit trail.
+    ///
     /// Durability first: the decision is in the audit trail before it takes effect. If the
-    /// trail cannot be written the decision is refused. A task settled by someone else while
-    /// the entry was being written (cancelled, withdrawn, decided) keeps that outcome.
+    /// trail cannot be written the decision is refused (the task still awaits approval).
     pub async fn decide(
         &self,
         id: &TaskId,
         decision: HandoffDecision,
         by: &str,
-    ) -> Result<TaskBrief, RpcError> {
+    ) -> Result<DecideReply, RpcError> {
+        let _one_at_a_time = self.inner.decisions.lock().await;
         let audits = {
             let st = self.lock();
-            let r = Self::awaiting_approval(&st, id)?;
+            let r = match Self::awaiting_approval(&st, id)? {
+                Awaiting::Yes(r) => r,
+                Awaiting::Already(brief) => {
+                    return Ok(DecideReply {
+                        already_answered: true,
+                        brief,
+                    })
+                }
+            };
             let task = &r.p.task;
             let mut audits = vec![AuditEntry {
                 t_ms: now_ms(),
@@ -1092,7 +1174,7 @@ impl Node {
                 },
             }];
             let edge_changes = decision == HandoffDecision::AlwaysAllow
-                && st.topo.get(&task.workstream).is_some_and(|t| {
+                && st.effective(&task.workstream).is_some_and(|t| {
                     t.edges
                         .iter()
                         .any(|e| e.from == task.from && e.to == task.to)
@@ -1123,46 +1205,22 @@ impl Node {
         let now = now_ms();
         let (brief, gate_to_withdraw) = {
             let mut st = self.lock();
-            let r = Self::awaiting_approval(&st, id)?;
+            // Only a decision moves a pending task on, and decisions are serialized: anything
+            // else that settled it meanwhile (a cancellation, its deadline) keeps its outcome.
+            let r = match Self::awaiting_approval(&st, id)? {
+                Awaiting::Yes(r) => r,
+                Awaiting::Already(brief) => {
+                    return Ok(DecideReply {
+                        already_answered: true,
+                        brief,
+                    })
+                }
+            };
             let task = r.p.task.clone();
             let gate = r.p.gate.clone();
             let new_state = decided_state(&decision, &r.p);
             if decision == HandoffDecision::AlwaysAllow {
-                if let Some(t) = st.topo.get_mut(&task.workstream) {
-                    let mut changed = false;
-                    for e in t
-                        .edges
-                        .iter_mut()
-                        .filter(|e| e.from == task.from && e.to == task.to)
-                    {
-                        e.policy = EdgePolicy::AlwaysAllow;
-                        changed = true;
-                    }
-                    if changed {
-                        let t = t.clone();
-                        let ev = EdgeEvent {
-                            workstream: t.workstream.clone(),
-                            version: t.version,
-                            from: task.from.clone(),
-                            to: task.to.clone(),
-                            policy: EdgePolicy::AlwaysAllow,
-                            cause: EdgeChangeCause::Decision,
-                            task: Some(task.id.clone()),
-                        };
-                        let rev = st.next_rev();
-                        acks.push(Some(self.inner.journal.submit(
-                            rev,
-                            now_ms(),
-                            Rec::Topology(Box::new(t)),
-                        )));
-                        let rev = st.next_rev();
-                        acks.push(Some(self.inner.journal.submit(
-                            rev,
-                            now_ms(),
-                            Rec::Edge(Box::new(ev)),
-                        )));
-                    }
-                }
+                acks.extend(self.allow_edge_always(&mut st, &task).into_iter().map(Some));
             }
             if let Some(r) = st.out.get_mut(id) {
                 r.p.set_state(new_state, now);
@@ -1185,20 +1243,81 @@ impl Node {
             self.withdraw_gate(&sid, &rid, reason).await;
         }
         self.inner.kick.notify_one();
-        brief.ok_or_else(|| err(codes::UNKNOWN_TASK, format!("no task {id}")))
+        brief
+            .map(|brief| DecideReply {
+                already_answered: false,
+                brief,
+            })
+            .ok_or_else(|| err(codes::UNKNOWN_TASK, format!("no task {id}")))
     }
 
-    fn awaiting_approval<'a>(st: &'a State, id: &TaskId) -> Result<&'a OutRec, RpcError> {
+    /// Set the edge `task.from → task.to` of the task's workstream to `always_allow` — a
+    /// declared edge in the pushed topology, else a node member's edge — and journal it with
+    /// an [`EdgeEvent`] (call under the lock). No such edge: nothing changes.
+    fn allow_edge_always(&self, st: &mut State, task: &Task) -> Vec<Ack> {
+        let ws = &task.workstream;
+        let mut acks = Vec::new();
+        let version = match st.topo.get_mut(ws) {
+            Some(t) => {
+                let mut changed = false;
+                for e in t
+                    .edges
+                    .iter_mut()
+                    .filter(|e| e.from == task.from && e.to == task.to)
+                {
+                    e.policy = EdgePolicy::AlwaysAllow;
+                    changed = true;
+                }
+                let version = t.version;
+                if changed {
+                    let t = t.clone();
+                    let rev = st.next_rev();
+                    acks.push(
+                        self.inner
+                            .journal
+                            .submit(rev, now_ms(), Rec::Topology(Box::new(t))),
+                    );
+                }
+                version
+            }
+            None => return acks,
+        };
+        if acks.is_empty() {
+            match st.member(ws, &task.to) {
+                Some(m) if m.spawned_by == task.from => {
+                    let mut m = m.clone();
+                    m.edge_policy = EdgePolicy::AlwaysAllow;
+                    acks.push(self.put_member(st, ws, m));
+                }
+                _ => return acks,
+            }
+        }
+        let ev = EdgeEvent {
+            workstream: ws.clone(),
+            version,
+            from: task.from.clone(),
+            to: task.to.clone(),
+            policy: EdgePolicy::AlwaysAllow,
+            cause: EdgeChangeCause::Decision,
+            task: Some(task.id.clone()),
+        };
+        let rev = st.next_rev();
+        acks.push(
+            self.inner
+                .journal
+                .submit(rev, now_ms(), Rec::Edge(Box::new(ev))),
+        );
+        acks
+    }
+
+    fn awaiting_approval<'a>(st: &'a State, id: &TaskId) -> Result<Awaiting<'a>, RpcError> {
         let Some(r) = st.out.get(id) else {
             return Err(err(codes::UNKNOWN_TASK, format!("no task {id}")));
         };
         if !matches!(r.p.state, TaskState::PendingApproval { .. }) {
-            return Err(err(
-                codes::INVALID_STATE,
-                format!("task {id} is {}, not awaiting approval", r.p.state.name()),
-            ));
+            return Ok(Awaiting::Already(r.brief()));
         }
-        Ok(r)
+        Ok(Awaiting::Yes(r))
     }
 
     /// Move an outbound task to a terminal state (no-op if it already is terminal).
@@ -1389,6 +1508,13 @@ impl Node {
             format!("task addressed to host {host}, not this one"),
         )
     }
+}
+
+/// Whether a task still awaits its handoff decision.
+enum Awaiting<'a> {
+    Yes(&'a OutRec),
+    /// Decided or settled already: the task as it stands.
+    Already(TaskBrief),
 }
 
 /// The state a handoff decision moves a pending task to.

@@ -26,7 +26,8 @@
 //!   [`SpawnAuthority`] (the supervisor) to plan it, raises a spawn gate on the calling session
 //!   unless the policy allows, then asks the authority to launch it and delegates the first
 //!   task. Journaled per request id (retries and restarts never spawn twice). Without an
-//!   authority: `spawn_unavailable`.
+//!   authority: `spawn_unavailable`. A workstream with launch settings spawns through the
+//!   node's own [`TopologySpawnAuthority`] instead ([`Node::enable_local_launch`]).
 //!
 //! Extension point for a later round (`transfer`): a new task mode and node-to-node methods on
 //! the same journal/pump.
@@ -37,6 +38,7 @@ mod delivery;
 mod diag;
 mod gate;
 mod journal;
+mod launch;
 mod node;
 mod pump;
 mod service;
@@ -44,6 +46,7 @@ mod spawn;
 mod state;
 mod transport;
 
+pub use launch::{TopologySpawnAuthority, WorkerMcp};
 pub use node::{Node, NodeConfig, MAX_WAIT};
 pub use service::NodeService;
 pub use spawn::{SpawnAuthority, UplinkSpawnAuthority};

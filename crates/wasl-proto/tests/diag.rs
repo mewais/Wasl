@@ -73,6 +73,21 @@ fn table() -> Vec<(WaslEvent, &'static str, &'static str, Vec<&'static str>)> {
             vec!["host", "data", "socket"],
         ),
         (
+            WaslEvent::DaemonHostIdFlagIgnored {
+                stored: id("a"),
+                flag: id("b"),
+            },
+            "wasl.daemon.host_id_flag_ignored",
+            "warn",
+            vec!["stored", "flag"],
+        ),
+        (
+            WaslEvent::ClientIdUnavailable { error: err() },
+            "wasl.client_id_unavailable",
+            "warn",
+            vec!["error"],
+        ),
+        (
             WaslEvent::DaemonAdopted {
                 running: 1,
                 finished: 2,
